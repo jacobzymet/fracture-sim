@@ -52,9 +52,11 @@ compiler or linker output across OS image and SDK revisions.
   offscreen software CGL and Windows retries with a checksum-pinned Mesa
   llvmpipe driver in a disposable directory. The Windows ZIP itself is not
   modified. The summary and PNG filenames distinguish software previews from
-  normal window captures. This probe is optional because hosted VMs may lack
-  OpenGL. A missing preview means unverified, not necessarily a VM issue.
-  Inspect the probe log before distributing a build.
+  normal window captures. An unavailable display gives a warning rather than
+  blocking packaging. A successful capture must show the Atrium and textured
+  ground on **both** sides: a missing or invalid frame after a successful exit
+  fails the job. A ZIP can exist before that check finishes, so always check
+  the job result before distributing a build.
 - The required Linux job checks desktop GLSL with the Khronos validator,
   launches the application under Xvfb using software OpenGL and
   checks that `--screenshot preview.png` produced a nonuniform image. The PNG is

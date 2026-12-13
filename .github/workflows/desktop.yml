@@ -70,14 +70,26 @@ jobs:
           python scripts/check_render.py
       - name: Retry Windows graphics with a temporary software driver
         id: mesa
-        if: runner.os == 'Windows' && steps.display.outcome == 'failure'
+        if: runner.os == 'Windows' && steps.display.outcome == 'failure' && steps.display.outputs.invalid_frame != 'true'
         continue-on-error: true
         timeout-minutes: 4
         run: python scripts/check_render.py --windows-mesa
+      - name: Preserve a rejected frame for diagnosis
+        if: steps.display.outputs.invalid_frame == 'true' || steps.mesa.outputs.invalid_frame == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: rejected-*.png
+          archive: false
+          retention-days: 3
       - name: Report graphics separately
         shell: bash
         run: |
-          if [[ "${{ steps.display.outputs.software_cgl }}" == true ]]; then
+          if [[ "${{ steps.display.outputs.invalid_frame }}" == true || "${{ steps.mesa.outputs.invalid_frame }}" == true ]]; then
+            echo "::error::The application launched but failed the Atrium image check."
+            echo "**Graphics:** failed the Atrium image check. Do not distribute this build." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          elif [[ "${{ steps.display.outputs.software_cgl }}" == true ]]; then
             echo "**Graphics:** macOS software CGL rendered an offscreen frame. Accelerated window unverified." >> "$GITHUB_STEP_SUMMARY"
           elif [[ "${{ steps.display.outcome }}" == success ]]; then
             echo "**Graphics:** rendered and checked a frame on the native runner." >> "$GITHUB_STEP_SUMMARY"

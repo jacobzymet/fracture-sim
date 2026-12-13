@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 from urllib.request import urlopen
 
-from PIL import Image
+from PIL import Image, ImageStat
 from package import ROOT, NAME, TITLE, TARGETS, extract
 
 
@@ -32,25 +32,53 @@ def software_gl(work, extracted):
     os.environ["GALLIUM_DRIVER"] = "llvmpipe"
 
 
+def write_output(key, value):
+    if os.getenv("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+            out.write(f"{key}={value}\n")
+
+
+def validate_atrium(frame):
+    # A valid HUD can hide a missing scene. On software CGL an entire floor
+    # triangle once disappeared, leaving solid sky in the lower-left corner.
+    with Image.open(frame) as image:
+        if image.format != "PNG" or image.width < 320 or image.height < 240:
+            raise ValueError("Expected an application screenshot at least 320 by 240")
+        pixels = image.convert("L")
+        w, h = pixels.size
+        for label, left, top, right, bottom, threshold in (
+            ("atrium", 28, 32, 72, 65, 8.0),
+            ("left ground", 5, 74, 16, 84, 0.8),
+            ("right ground", 84, 74, 95, 84, 0.8),
+        ):
+            area = pixels.crop((w * left // 100, h * top // 100,
+                                w * right // 100, h * bottom // 100))
+            deviation = ImageStat.Stat(area).stddev[0]
+            if deviation < threshold:
+                raise ValueError(f"Missing {label}: luminance deviation {deviation:.2f}")
+        return f"{w} × {h}"
+
+
 def capture(binary, directory, platform):
     frame = directory / "preview.png"
-    result = subprocess.run([binary, "--screenshot", frame], cwd=directory, timeout=90,
+    command = [binary, "--scene", "atrium", "--window", "1280x800", "--screenshot", frame]
+    result = subprocess.run(command, cwd=directory, timeout=90,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     output = result.stdout.decode("utf-8", errors="replace")
     print(output, end="")
     result.check_returncode()
     if "Renderer: software CGL (offscreen)" in output.splitlines():
         platform += "-software-cgl"
-    with Image.open(frame) as image:
-        if image.format != "PNG" or image.width < 320 or image.height < 240:
-            raise ValueError("Expected an application screenshot at least 320 by 240")
-        if image.convert("RGB").resize((128, 72)).getcolors(32) is not None:
-            raise ValueError("Blank or nearly uniform application frame")
-        print(f"{platform}: rendered {image.width} × {image.height}")
+    try:
+        size = validate_atrium(frame)
+    except (OSError, ValueError):
+        write_output("invalid_frame", "true")
+        if frame.is_file():
+            shutil.copyfile(frame, ROOT / f"rejected-{platform}.png")
+        raise
+    print(f"{platform}: rendered {size}")
     shutil.copyfile(frame, ROOT / f"preview-{platform}.png")
-    if os.getenv("GITHUB_OUTPUT"):
-        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-            out.write(f"software_cgl={str(platform.endswith('-software-cgl')).lower()}\n")
+    write_output("software_cgl", str(platform.endswith("-software-cgl")).lower())
 
 
 def main():

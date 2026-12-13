@@ -62,6 +62,27 @@ fn cube() -> (Vec<Vertex>, Vec<u16>) {
     (v, idx)
 }
 
+// Keep each triangle comfortably inside the clipping range of Apple's
+// software rasterizer. One screen-spanning triangle can be clipped away
+// when its vertices sit on different sides of the camera's far plane.
+fn ground_tile() -> (Vec<Vertex>, Vec<u16>) {
+    let points = [
+        [-0.5, 0., -0.5],
+        [-0.5, 0., 0.5],
+        [0.5, 0., 0.5],
+        [0.5, 0., -0.5],
+    ];
+    let vertices = points
+        .into_iter()
+        .map(|point| Vertex {
+            point,
+            normal: [0., 1., 0.],
+            uv: [0., 0.],
+        })
+        .collect();
+    (vertices, vec![0, 1, 2, 0, 2, 3])
+}
+
 fn sphere() -> (Vec<Vertex>, Vec<u16>) {
     const BANDS: u16 = 20;
     const SLICES: u16 = 32;
@@ -268,14 +289,18 @@ impl Renderer {
             ..params
         });
         let shadow_pass = ctx.new_render_pass(dummy, Some(shadow));
-        let mut ground = Batch::new(ctx, cube(), shadow);
-        ground.instances.push(Instance::new(
-            vec3(0., -0.5, 0.),
-            vec3(3000., 1., 3000.),
-            Quat::IDENTITY,
-            0.,
-            1.,
-        ));
+        let mut ground = Batch::new(ctx, ground_tile(), shadow);
+        for z in -20..20 {
+            for x in -20..20 {
+                ground.instances.push(Instance::new(
+                    vec3(x as f32 + 0.5, 0., z as f32 + 0.5) * 96.,
+                    vec3(96., 1., 96.),
+                    Quat::IDENTITY,
+                    0.,
+                    1.,
+                ));
+            }
+        }
         ground.upload(ctx);
         Self {
             ground,
