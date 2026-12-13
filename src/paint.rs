@@ -8,6 +8,8 @@ use std::collections::HashMap;
 pub type Tint = [f32; 4];
 const ATLAS: usize = 1024;
 const PX: f32 = 30.;
+const SHEET_Y: usize = 544;
+const TILE: [usize; 2] = [256, 160];
 const LIMIT: usize = 16_000;
 const WHITE: [f32; 2] = [1.5 / ATLAS as f32; 2];
 
@@ -36,6 +38,11 @@ pub struct Paint {
 fn atlas() -> (Vec<u8>, HashMap<(bool, char), Glyph>) {
     let mut pixels = vec![0; ATLAS * ATLAS * 4];
     let mut table = HashMap::new();
+    // White RGB, even in the transparent gutters, keeps linear font
+    // sampling clean next to the embedded RGB scene previews.
+    for rgba in pixels[..ATLAS * SHEET_Y * 4].as_chunks_mut::<4>().0 {
+        rgba[..3].fill(255);
+    }
     for y in 0..4 {
         pixels[y * ATLAS * 4..y * ATLAS * 4 + 16].fill(255);
     }
@@ -54,7 +61,7 @@ fn atlas() -> (Vec<u8>, HashMap<(bool, char), Glyph>) {
                 x = 2;
                 h = 0;
             }
-            assert!(y + height + 2 < ATLAS);
+            assert!(y + height + 2 < SHEET_Y);
             for row in 0..height {
                 for col in 0..w {
                     let offset = ((y + row) * ATLAS + col + x) * 4;
@@ -76,6 +83,25 @@ fn atlas() -> (Vec<u8>, HashMap<(bool, char), Glyph>) {
             x += w + 4;
             h = h.max(height);
         }
+    }
+    let bytes = include_bytes!("../assets/scenes.png");
+    let mut reader = png::Decoder::new(&bytes[..])
+        .read_info()
+        .expect("scene sheet");
+    let mut sheet = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut sheet).expect("scene sheet data");
+    assert_eq!(
+        (info.width as usize, info.height as usize, info.color_type),
+        (ATLAS, ATLAS - SHEET_Y, png::ColorType::Rgb)
+    );
+    for (rgb, pixel) in sheet
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip(pixels[SHEET_Y * ATLAS * 4..].as_chunks_mut::<4>().0)
+    {
+        pixel[..3].copy_from_slice(rgb);
+        pixel[3] = 255;
     }
     (pixels, table)
 }
@@ -155,6 +181,25 @@ impl Paint {
         }
         self.indices
             .extend([first, first + 1, first + 2, first, first + 2, first + 3]);
+    }
+
+    pub fn scene(&mut self, index: usize, [x, y, w, h]: [f32; 4]) {
+        let [tw, th] = TILE;
+        let left = index % 4 * tw;
+        let top = SHEET_Y + index / 4 * th;
+        // Sample the first/last texel centers, not neighboring scenes.
+        let [u, v, r, b] = [
+            left as f32 + 0.5,
+            top as f32 + 0.5,
+            (left + tw) as f32 - 0.5,
+            (top + th) as f32 - 0.5,
+        ]
+        .map(|t| t / ATLAS as f32);
+        self.quad(
+            [[x, y], [x + w, y], [x + w, y + h], [x, y + h]],
+            [[u, v], [r, v], [r, b], [u, b]],
+            [1.; 4],
+        );
     }
 
     pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, tint: Tint) {

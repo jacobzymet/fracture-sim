@@ -16,7 +16,7 @@ Use an up-to-date desktop OpenGL driver with instancing (OpenGL 3.3 or later). O
 
 ## First run
 
-Open **Scenes** or press `Tab`. Try **Screen wall** for a first impact, **Balance** to watch a stack tumble, or **Skyline** to explore nine towers containing over 8.6 million blocks at Fine detail. **Fine** (the default) uses blocks half as wide, tall, and deep. The building keeps its size and gets eight times as many independently breakable cells. Choose **Standard** in the scene picker if you prefer a faster response on a slower computer. Select a preset to apply a change, or close the picker to cancel.
+Open **Scenes** or press `Tab`. Each preview is a real view of that scene. Use the left and right arrows to switch categories and up and down to browse within a category. Try **Screen wall** for a first impact, **Balance** to watch a stack tumble, or **Skyline** to explore nine towers containing over 8.6 million blocks at Fine detail. **Fine** (the default) uses blocks half as wide, tall, and deep. The building keeps its size and gets eight times as many independently breakable cells. Choose **Standard** in the scene picker if you prefer a faster response on a slower computer. Select a preset to apply a change, or close the picker to cancel.
 
 | Action | Mouse / keyboard |
 | --- | --- |
@@ -81,6 +81,8 @@ cargo run --release --locked -- --scene balance --demo --ticks 143 --window 1280
 ```
 
 The smoke run needs no display. It launches one sphere in each preset at both detail levels, advances 135 steps, checks that blocks detached, and checks bookkeeping and finite positions. It reports physics-only timings, **not FPS**. The profile example separates setup, collider counts, grouping work, impact cost peak awake bodies and secondary splits for the same short runs. These are example workloads, not worst-case limits.
+
+After changing scene layouts, build the release application and run `cargo run --release --locked --example gallery` on a desktop with graphics support to refresh the embedded preview sheet. Rebuild the app to include it. The scene browser never needs to load twelve simulations at runtime.
 
 The screenshot command uses the actual renderer, saves a PNG and exits. On a Mac VM that offers only a software OpenGL format it renders the same scene and interface into an offscreen framebuffer. This verifies the rendering path, not interactive window support. Use `--first-person` to start at street level with a free cursor, `--clean` to hide the interface, or omit `--demo` to capture the initial state. `--scene` accepts the names in the table or numbers `1` to `12`.
 

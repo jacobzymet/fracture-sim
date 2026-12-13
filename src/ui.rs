@@ -117,55 +117,55 @@ pub fn scale(extent: Vec2, dpi: f32) -> f32 {
     dpi.min(extent.x / 780.).min(extent.y / 440.).max(0.01)
 }
 
-const ICON: usize = 36;
+// Validated against the generator below. Opening Scenes never constructs a
+// second city just to read a label or upload another preview texture.
+const BLOCKS: [usize; Scene::ALL.len()] = [
+    41_568, 16_364, 9_566, 189_390, 236_020, 267_620, 301_164, 1_075_444, 131_197, 102_840,
+    164_840, 43_281,
+];
 
-// Build small elevation silhouettes once from the actual block grids. Only
-// the row runs and the block counts survive, not twelve spare sandboxes.
-struct Preview {
-    count: usize,
-    runs: Vec<[f32; 3]>,
+#[derive(Clone, Copy)]
+struct Gallery {
+    bounds: Rect,
+    row: f32,
+    column: f32,
+    margin: f32,
+    footer: bool,
 }
-
-impl Preview {
-    fn build(scene: Scene) -> Self {
-        let grid = scene.build();
-        let mut raster = [[false; ICON]; ICON];
-        let [w, h, d] = grid.dim.to_array().map(|v| v as usize);
-        let span = w.max(h);
-        let (ox, oy) = ((span - w) / 2, (span - h) / 2);
-        let mut count = 0;
-        for (i, row) in grid.cells().chunks_exact(w).enumerate() {
-            let y = (oy + i / d) * ICON / span;
-            for (x, &v) in row.iter().enumerate() {
-                if v == 0 {
-                    continue;
-                }
-                count += 1;
-                raster[ICON - y - 1][(ox + x) * ICON / span] = true;
-            }
+impl Gallery {
+    fn new(extent: Vec2) -> Self {
+        let w = (extent.x - 56.).clamp(742., 1000.);
+        let h = (extent.y - 64.).clamp(390., 636.);
+        let x = ((extent.x - w) * 0.5).floor();
+        let y = ((extent.y - h) * 0.5).floor();
+        let footer = h >= 480.;
+        let margin = if w > 860. { 26. } else { 22. };
+        let column = ((w - margin * 2. + 12.) / 3.).floor();
+        let row = ((h - 99. - if footer { 47. } else { 16. }) / 4.).floor();
+        Self {
+            bounds: [x, y, w, h],
+            row,
+            column,
+            margin,
+            footer,
         }
-        let mut runs = Vec::new();
-        for (y, row) in raster.iter().enumerate() {
-            let mut x = 0;
-            while x < ICON {
-                if row[x] {
-                    let start = x;
-                    while x < ICON && row[x] {
-                        x += 1;
-                    }
-                    runs.push([start as f32, y as f32, (x - start) as f32]);
-                } else {
-                    x += 1;
-                }
-            }
-        }
-        Self { count, runs }
+    }
+    fn entry(self, index: usize) -> Rect {
+        let [x, y, _, _] = self.bounds;
+        [
+            x + self.margin + (index / 4) as f32 * self.column,
+            y + 97. + (index % 4) as f32 * self.row,
+            self.column - 12.,
+            self.row - 6.,
+        ]
     }
 }
 
-fn previews() -> &'static [Preview; Scene::ALL.len()] {
-    static SET: std::sync::OnceLock<[Preview; Scene::ALL.len()]> = std::sync::OnceLock::new();
-    SET.get_or_init(|| Scene::ALL.map(Preview::build))
+pub fn navigate(focus: Scene, dx: isize, dy: isize) -> Scene {
+    let i = focus.index() as isize;
+    let col = (i / 4 + dx).rem_euclid(3);
+    let row = (i % 4 + dy).rem_euclid(4);
+    Scene::ALL[(col * 4 + row) as usize]
 }
 
 pub struct Hud {
@@ -466,106 +466,159 @@ impl Hud {
         focus: Scene,
         selection: Detail,
     ) {
-        let (w, h) = (742., 390.);
-        let x = ((extent.x - w) * 0.5).floor();
-        let y = ((extent.y - h) * 0.5).floor();
+        let gallery = Gallery::new(extent);
+        let [x, y, w, h] = gallery.bounds;
+        let pad = gallery.margin;
         self.hits
             .push((Action::Browse, [0., 0., extent.x, extent.y]));
-        self.hits.push((Action::None, [x, y, w, h]));
+        self.hits.push((Action::None, gallery.bounds));
         self.paint
-            .rect(0., 0., extent.x, extent.y, [0.035, 0.04, 0.05, 0.45]);
-        self.paint.pill([x, y, w, h], 10., BAR);
+            .rect(0., 0., extent.x, extent.y, [0.035, 0.04, 0.05, 0.50]);
+        self.paint.pill(gallery.bounds, 10., BAR);
         self.paint
-            .text("Scenes", x + 24., y + 31., 19., true, PAPER);
+            .text("Scenes", x + pad, y + 31., 20., true, PAPER);
         self.paint.text(
-            "Select a preset to apply changes.",
-            x + 111.,
+            if selection == Detail::Fine {
+                "Half-size blocks · 8× the count"
+            } else {
+                "Larger blocks · lighter simulation"
+            },
+            x + pad + 89.,
             y + 32.,
             13.,
             false,
             QUIET,
         );
+        let right = x + w - pad;
         self.paint
-            .text("Blocks", x + 402., y + 31., 13., false, QUIET);
+            .text("Block size", right - 342., y + 31., 13., false, QUIET);
+        self.paint.pill([right - 369., y + 21., 19., 21.], 3., LINE);
+        self.paint
+            .centered("B", right - 359.5, y + 31.5, 12., true, PAPER);
+        let sx = right - 254.;
+        self.paint
+            .pill([sx, y + 12., 195., 38.], 5., [0.065, 0.076, 0.085, 1.]);
         for (detail, label, start, width) in [
-            (Detail::Standard, "Standard", 462., 104.),
-            (Detail::Fine, "Fine", 569., 87.),
+            (Detail::Standard, "Standard", 2., 104.),
+            (Detail::Fine, "Fine", 107., 86.),
         ] {
-            let r = [x + start, y + 13., width, 36.];
-            self.hits.push((Action::Detail(detail), r));
+            let r = [sx + start, y + 14., width, 34.];
             let on = selection == detail;
-            self.paint.pill(
-                r,
-                5.,
-                if on {
-                    LINE
-                } else if contains(r, mouse) {
-                    HOVER
-                } else {
-                    BAR
-                },
-            );
+            self.hits.push((Action::Detail(detail), r));
+            if on || contains(r, mouse) {
+                self.paint.pill(r, 4., if on { LINE } else { HOVER });
+            }
             self.paint.centered(
                 label,
-                x + start + width * 0.5,
+                r[0] + width * 0.5,
                 y + 31.,
                 14.,
                 true,
                 if on { ACCENT } else { PAPER },
             );
         }
-        self.button([x + w - 54., y + 13., 36., 36.], Action::Browse, mouse);
-        self.paint
-            .centered("×", x + w - 36., y + 30., 23., false, PAPER);
-        self.paint.rect(x + 24., y + 59., w - 48., 1., LINE);
-        let previews = previews();
+        self.button([right - 36., y + 13., 36., 36.], Action::Browse, mouse);
+        for direction in [-1., 1.] {
+            self.paint.line(
+                [right - 24., y + 31. - direction * 6.],
+                [right - 12., y + 31. + direction * 6.],
+                1.7,
+                PAPER,
+            );
+        }
+        self.paint.rect(x + pad, y + 61., w - 2. * pad, 1., LINE);
         for (i, label) in ["Classics", "High-rises", "Structures"].iter().enumerate() {
-            let left = x + 24. + i as f32 * 235.;
-            self.paint.text(label, left, y + 84., 13., true, QUIET);
-            for row in 0..4 {
-                let index = i * 4 + row;
-                let scene = Scene::ALL[index];
-                let preview = &previews[index];
-                let top = y + 103. + row as f32 * 67.;
-                let r = [left, top, 224., 60.];
-                self.hits.push((Action::Choose(scene), r));
-                let hover = contains(r, mouse);
-                let selected = scene == current;
-                let fill = if hover || scene == focus {
-                    HOVER
-                } else {
-                    [0.133, 0.147, 0.161, 1.]
-                };
-                self.paint.pill(r, 5., fill);
-                if scene == focus {
-                    self.paint.rect(left, top + 7., 2., 46., ACCENT);
-                }
-                let tint = if selected {
-                    ACCENT
-                } else if hover {
-                    PAPER
-                } else {
-                    QUIET
-                };
-                for &[u, v, length] in &preview.runs {
-                    self.paint
-                        .rect(left + 13. + u, top + 12. + v, length, 1., tint);
-                }
-                self.paint.text(
-                    scene.name(),
-                    left + 62.,
-                    top + 19.,
-                    15.,
-                    true,
-                    if selected { ACCENT } else { PAPER },
-                );
-                let n = format!(
-                    "{} blocks",
-                    thousands(preview.count * selection.multiplier())
-                );
-                self.paint
-                    .text(&n, left + 62., top + 41., 12., false, QUIET);
+            self.paint.text(
+                label,
+                x + pad + i as f32 * gallery.column,
+                y + 81.,
+                14.,
+                true,
+                QUIET,
+            );
+        }
+        let compact = gallery.column < 264.;
+        for (i, scene) in Scene::ALL.into_iter().enumerate() {
+            let [left, top, width, height] = gallery.entry(i);
+            let r = [left, top, width, height];
+            self.hits.push((Action::Choose(scene), r));
+            let active = scene == current;
+            let over = contains(r, mouse);
+            let focused = scene == focus;
+            if focused {
+                self.paint.pill(r, 5., ACCENT);
             }
+            let fill = if over || focused {
+                HOVER
+            } else {
+                [0.126, 0.139, 0.151, 1.]
+            };
+            self.paint
+                .pill([left + 1.5, top + 1.5, width - 3., height - 3.], 4., fill);
+            let tw = ((height - 12.) * 1.6)
+                .min(width - if compact { 127. } else { 144. })
+                .round();
+            let cy = top + height * 0.5;
+            self.paint.scene(
+                i,
+                [left + 7., (cy - tw / 3.2).round(), tw, (tw / 1.6).round()],
+            );
+            let tx = left + tw + if compact { 16. } else { 20. };
+            let detail = height >= 85. && width >= 264.;
+            self.paint.text(
+                scene.name(),
+                tx,
+                cy - if detail { 19. } else { 10. },
+                if compact { 14. } else { 16. },
+                true,
+                if active { ACCENT } else { PAPER },
+            );
+            let count = thousands(BLOCKS[i] * selection.multiplier());
+            self.paint.text(
+                &format!("{count} blocks"),
+                tx,
+                cy + if detail { 3. } else { 11. },
+                if compact { 12. } else { 13. },
+                false,
+                QUIET,
+            );
+            if detail {
+                let note = [
+                    "Open floors",
+                    "Raised crossing",
+                    "Solid panels",
+                    "Stepped floors",
+                    "Vertical fins",
+                    "Stepped crown",
+                    "Linked towers",
+                    "Nine towers",
+                    "Two tiers of arches",
+                    "Curved roof",
+                    "Circular galleries",
+                    "Stacked slabs",
+                ][i];
+                self.paint.text(note, tx, cy + 23., 12., false, QUIET);
+            }
+        }
+        if gallery.footer {
+            let footer_y = y + h - 24.;
+            self.paint.text(
+                "Arrows to browse     ·     Enter to open     ·     Esc to cancel",
+                x + pad,
+                footer_y,
+                13.,
+                false,
+                QUIET,
+            );
+            let now = format!("Current: {}", current.name());
+            self.paint.text(
+                &now,
+                right - self.paint.width(&now, 13., true),
+                footer_y,
+                13.,
+                true,
+                ACCENT,
+            );
         }
     }
 
@@ -664,14 +717,30 @@ mod tests {
     }
 
     #[test]
-    fn browser_previews_match_their_scenes_and_fit_one_draw() {
-        let mut total = 0;
-        for (scene, preview) in Scene::ALL.into_iter().zip(previews()) {
-            assert_eq!(preview.count, scene.build().count());
-            assert!(!preview.runs.is_empty());
-            total += preview.runs.len();
+    fn gallery_counts_and_keyboard_order_match_their_scenes() {
+        for (i, scene) in Scene::ALL.into_iter().enumerate() {
+            assert_eq!(BLOCKS[i], scene.build().count());
+            assert_eq!(navigate(navigate(scene, 0, -1), 0, 1), scene);
+            assert_eq!(navigate(navigate(scene, 1, 0), -1, 0), scene);
+            assert_eq!(navigate(scene, 0, -1).index() / 4, i / 4);
+            assert_eq!(navigate(scene, 1, 0).index() % 4, i % 4);
         }
-        assert!(total < 1400, "too many preview strokes: {total}");
+    }
+    #[test]
+    fn gallery_layout_has_room_for_every_thumbnail() {
+        for w in (780..=1450).step_by(7) {
+            for h in (440..=1000).step_by(9) {
+                let g = Gallery::new(vec2(w as f32, h as f32));
+                let [x, y, w, h] = g.bounds;
+                assert!(x >= 0. && y >= 0.);
+                for i in 0..Scene::ALL.len() {
+                    let [left, top, ew, eh] = g.entry(i);
+                    assert!(left >= x + g.margin && left + ew <= x + w - g.margin);
+                    assert!(top >= y + 95. && top + eh <= y + h - if g.footer { 45. } else { 15. });
+                    assert!(ew >= 220. && eh >= 60.);
+                }
+            }
+        }
     }
     #[test]
     fn layout_keeps_a_minimum_logical_area() {

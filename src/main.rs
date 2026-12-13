@@ -573,10 +573,10 @@ impl EventHandler for App {
                     Detail::Fine => Detail::Standard,
                     Detail::Standard => Detail::Fine,
                 })),
-                Left => self.browsing = Some(focus.offset(-4)),
-                Right => self.browsing = Some(focus.offset(4)),
-                Up => self.browsing = Some(focus.offset(-1)),
-                Down => self.browsing = Some(focus.offset(1)),
+                Left => self.browsing = Some(ui::navigate(focus, -1, 0)),
+                Right => self.browsing = Some(ui::navigate(focus, 1, 0)),
+                Up => self.browsing = Some(ui::navigate(focus, 0, -1)),
+                Down => self.browsing = Some(ui::navigate(focus, 0, 1)),
                 Enter | KpEnter if !repeat => self.action(Action::Choose(focus)),
                 _ => {}
             }
