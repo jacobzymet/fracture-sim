@@ -1,4 +1,5 @@
 mod camera;
+mod display;
 mod paint;
 mod render;
 mod ui;
@@ -449,7 +450,10 @@ fn main() {
         window_height: opt.height,
         window_resizable: true,
         high_dpi: true,
-        sample_count: 4,
+        sample_count: display::sample_count().unwrap_or_else(|err| {
+            eprintln!("{err}");
+            std::process::exit(1);
+        }),
         platform: conf::Platform {
             swap_interval: Some(1),
             linux_wm_class: "physics-destruction-sim",
