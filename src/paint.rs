@@ -250,7 +250,7 @@ impl Paint {
         self.text(s, x - self.width(s, size, bold) * 0.5, y, size, bold, tint);
     }
 
-    pub fn submit(&mut self, ctx: &mut Context, extent: Vec2) {
+    pub fn submit(&mut self, ctx: &mut Context, extent: Vec2, target: Option<RenderPass>) {
         if self.verts.is_empty() {
             return;
         }
@@ -263,7 +263,7 @@ impl Paint {
             self.binding.index_buffer,
             BufferSource::slice(&self.indices),
         );
-        ctx.begin_default_pass(PassAction::Nothing);
+        ctx.begin_pass(target, PassAction::Nothing);
         ctx.apply_pipeline(&self.pipeline);
         ctx.apply_bindings(&self.binding);
         ctx.apply_uniforms(UniformsSource::table(&extent.to_array()));

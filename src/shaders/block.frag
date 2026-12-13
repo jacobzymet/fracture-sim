@@ -35,16 +35,15 @@ float daylight(float cosine) {
     vec2 texel = vec2(1.0 / 2048.0);
     vec2 base = (floor(q.xy / texel - 0.5) + 0.5) * texel;
     vec2 f = (q.xy - base) / texel;
+    // Combine overlapping bilinear footprints: the same soft 3x3 filter
+    // as nine manual four-tap samples, with just 16 distinct depth fetches.
+    vec4 wx = vec4(1.0 - f.x,1.0,1.0,f.x);
+    vec4 wy = vec4(1.0 - f.y,1.0,1.0,f.y);
     float light = 0.0;
-    for (int y = -1; y <= 1; ++y) {
-        for (int x = -1; x <= 1; ++x) {
-            vec2 p = base + vec2(x,y) * texel;
-            vec4 z = vec4(texture(SunDepth, p).r,
-                          texture(SunDepth, p + vec2(texel.x, 0)).r,
-                          texture(SunDepth, p + vec2(0, texel.y)).r,
-                          texture(SunDepth, p + texel).r);
-            vec4 pass = step(vec4(q.z - bias), z);
-            light += mix(mix(pass.x, pass.y, f.x), mix(pass.z, pass.w, f.x), f.y);
+    for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+            vec2 p = base + vec2(x-1,y-1) * texel;
+            light += wx[x] * wy[y] * step(q.z - bias, texture(SunDepth,p).r);
         }
     }
     float edge = max(abs(q.x - 0.5), abs(q.y - 0.5));
@@ -84,13 +83,16 @@ void main() {
         vec2 coord = world.xy * abs(n.z) + world.xz * abs(n.y) + world.zy * abs(n.x);
         weather = materialNoise(coord * 0.58) * 0.055 + materialNoise(coord * 0.12) * 0.075;
         vec2 px = max(fwidth(uv), vec2(0.0001));
-        vec2 border = min(uv, 1.0 - uv);
+        vec2 cellUV = fract(uv);
+        vec2 border = min(cellUV,1.0 - cellUV);
         vec2 strength = clamp((0.021 + 0.48 * px - border) / px, 0.0, 1.0);
         strength *= min(vec2(1.0), 0.105 / px);
         float joint = max(strength.x, strength.y);
         vec2 lip = clamp((0.052 + 0.48 * px - border) / px, 0.0, 1.0);
         float bevel = (max(lip.x, lip.y) - joint) * min(1.0, 0.075 / max(px.x,px.y));
-        albedo = vec3(0.745,0.730,0.686) * (shade + weather - 0.070);
+        vec3 cell = floor(world + vec3(Lot.x,0.0,Lot.y) - n * 0.01);
+        float tone = kind < 2.5 ? hash(cell.xz + cell.y * vec2(45.0,83.0)) : hash(floor(uv));
+        albedo = vec3(0.745,0.730,0.686) * (shade + 0.09 * (tone-0.5) + weather - 0.070);
         if (kind > 1.5 && kind < 2.5) albedo *= vec3(0.80,0.81,0.82);
         albedo *= 1.0 - 0.37 * joint + 0.065 * bevel;
         ao = 0.80 + 0.20 * smoothstep(0.0, 2.1, world.y);

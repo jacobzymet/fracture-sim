@@ -68,17 +68,27 @@ jobs:
         run: |
           python -m pip install --only-binary=:all: --require-hashes -r scripts/render-requirements.txt
           python scripts/check_render.py
-      - name: Report native graphics separately
+      - name: Retry Windows graphics with a temporary software driver
+        id: mesa
+        if: runner.os == 'Windows' && steps.display.outcome == 'failure'
+        continue-on-error: true
+        timeout-minutes: 4
+        run: python scripts/check_render.py --windows-mesa
+      - name: Report graphics separately
         shell: bash
         run: |
-          if [[ "${{ steps.display.outcome }}" == success ]]; then
-            echo "**Native graphics:** rendered and checked a frame on the runner." >> "$GITHUB_STEP_SUMMARY"
+          if [[ "${{ steps.display.outputs.software_cgl }}" == true ]]; then
+            echo "**Graphics:** macOS software CGL rendered an offscreen frame. Accelerated window unverified." >> "$GITHUB_STEP_SUMMARY"
+          elif [[ "${{ steps.display.outcome }}" == success ]]; then
+            echo "**Graphics:** rendered and checked a frame on the native runner." >> "$GITHUB_STEP_SUMMARY"
+          elif [[ "${{ steps.mesa.outcome }}" == success ]]; then
+            echo "**Graphics:** Windows software OpenGL (Mesa) passed. The default driver did not render a frame." >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "::warning::Native rendering unverified; check the display probe log. Hosted VMs may lack OpenGL."
-            echo "**Native graphics:** unverified. Check the display probe log before distributing." >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::Graphics unverified; check the display probe log. Hosted VMs may lack OpenGL."
+            echo "**Graphics:** unverified. Check the display probe log before distributing." >> "$GITHUB_STEP_SUMMARY"
           fi
-      - name: Upload verified native frame
-        if: steps.display.outcome == 'success'
+      - name: Upload verified frame
+        if: steps.display.outcome == 'success' || steps.mesa.outcome == 'success'
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -100,8 +110,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends xvfb xauth libgl1-mesa-dri libgl-dev libx11-dev libxi-dev libxcursor1 python3-pil glslang-tools
-      - name: Compile and link block shaders against desktop GLSL
-        run: glslangValidator -l src/shaders/block.vert src/shaders/block.frag
+      - name: Compile and link desktop GLSL
+        run: |
+          glslangValidator -l src/shaders/block.vert src/shaders/block.frag
+          glslangValidator -l src/shaders/ui.vert src/shaders/ui.frag
       - name: Draw and validate a frame through the real app
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"

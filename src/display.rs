@@ -8,7 +8,7 @@ fn preferred(mut accepts: impl FnMut(i32) -> bool) -> Option<i32> {
 
 #[cfg(target_os = "macos")]
 mod apple {
-    use std::ffi::c_void;
+    use std::ffi::{c_char, c_void, CString};
     use std::ptr;
     // CGLPixelFormatAttribute values defined in Apple's OpenGL/CGLTypes.h.
     const DOUBLE_BUFFER: u32 = 5;
@@ -31,9 +31,40 @@ mod apple {
             count: *mut i32,
         ) -> i32;
         fn CGLReleasePixelFormat(format: *mut c_void);
+        fn CGLCreateContext(format: *mut c_void, share: *mut c_void, ctx: *mut *mut c_void) -> i32;
+        fn CGLReleaseContext(ctx: *mut c_void);
+        fn CGLSetCurrentContext(ctx: *mut c_void) -> i32;
+    }
+    unsafe extern "C" {
+        fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+
+    struct Format(*mut c_void);
+    impl Drop for Format {
+        fn drop(&mut self) {
+            // SAFETY: constructed only for a retained CGL pixel format.
+            unsafe {
+                CGLReleasePixelFormat(self.0);
+            }
+        }
+    }
+
+    struct Current(*mut c_void);
+    impl Drop for Current {
+        fn drop(&mut self) {
+            // SAFETY: the one-off capture owns this thread's only GL context.
+            unsafe {
+                CGLSetCurrentContext(ptr::null_mut());
+                CGLReleaseContext(self.0);
+            }
+        }
     }
 
     pub(super) fn available(samples: i32, accelerated: bool) -> bool {
+        choose(samples, accelerated).is_some()
+    }
+
+    fn choose(samples: i32, accelerated: bool) -> Option<Format> {
         let mut attrs = Vec::with_capacity(20);
         if accelerated {
             attrs.push(ACCELERATED);
@@ -64,16 +95,62 @@ mod apple {
         unsafe {
             let result = CGLChoosePixelFormat(attrs.as_ptr(), &mut format, &mut count);
             let ok = result == 0 && !format.is_null() && count > 0;
-            if !format.is_null() {
-                CGLReleasePixelFormat(format);
-            }
+
             eprintln!(
                 "CGL: accelerated={accelerated} samples={samples} code={result} formats={count}"
             );
-            ok
+            if format.is_null() {
+                None
+            } else {
+                Some(Format(format)).filter(|_| ok)
+            }
         }
     }
+
+    // Miniquad's Cocoa window requests a hardware-accelerated pixel format.
+    // VM-only, screenshot-only fallback: ask CGL for the nonaccelerated format
+    // and use the same render backend with an explicit framebuffer.
+    pub(crate) fn mac_capture(opt: crate::Options) -> Result<(), Box<dyn std::error::Error>> {
+        let fmt = choose(1, false).ok_or("no software CGL pixel format")?;
+        let mut raw = ptr::null_mut();
+        // SAFETY: fmt stays alive through creation, the context is not shared,
+        // and the framework remains linked for the lifetime of the executable.
+        let result = unsafe { CGLCreateContext(fmt.0, ptr::null_mut(), &mut raw) };
+        if result != 0 || raw.is_null() {
+            return Err(format!("CGLCreateContext: {result}").into());
+        }
+        let _current = Current(raw);
+        // SAFETY: Current holds the context until the renderer has been dropped.
+        let result = unsafe { CGLSetCurrentContext(raw) };
+        if result != 0 {
+            return Err(format!("CGLSetCurrentContext: {result}").into());
+        }
+        miniquad::gl::load_gl_funcs(|name| {
+            let name = CString::new(name).ok()?;
+            // SAFETY: RTLD_DEFAULT is (void *)-2 on Darwin. Miniquad converts
+            // the untyped address to the signature for this exact GL entry.
+            unsafe {
+                let addr = dlsym((-2_isize) as *mut c_void, name.as_ptr());
+                if addr.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<*mut c_void, unsafe extern "C" fn()>(
+                        addr,
+                    ))
+                }
+            }
+        });
+        println!("Renderer: software CGL (offscreen)");
+        let w = opt.width as u32;
+        let h = opt.height as u32;
+        let ctx = Box::new(miniquad::GlContext::new());
+        let mut app = crate::App::new(opt, ctx, w as f32 / h as f32);
+        app.capture_offscreen(w, h)
+    }
 }
+
+#[cfg(target_os = "macos")]
+pub(crate) use apple::mac_capture;
 
 #[cfg(target_os = "macos")]
 pub fn sample_count() -> Result<i32, &'static str> {

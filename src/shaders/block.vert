@@ -24,7 +24,10 @@ vec3 rotate(vec3 p) {
 void main() {
     world = Placement.xyz + rotate(Position * Size.xyz);
     normal = rotate(Normal);
-    uv = Face;
+    // A single merged box can contain many cells. Face coordinates are in
+    // block units, including on an arbitrarily rotated detached panel.
+    vec2 spans = abs(Normal.x) * Size.yz + abs(Normal.y) * Size.zx + abs(Normal.z) * Size.xy;
+    uv = Face * max(vec2(1.0),round(spans));
     kind = Placement.w;
     shade = Size.w;
     gl_Position = ViewProj * vec4(world, 1.0);

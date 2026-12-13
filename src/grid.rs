@@ -170,32 +170,19 @@ impl Grid {
         self.cells.iter().filter(|&&v| v != 0).count()
     }
 
-    pub fn for_surface(&self, mut visit: impl FnMut(IVec3, u8, u8)) {
-        for y in 0..self.dim.y {
-            for z in 0..self.dim.z {
-                for x in 0..self.dim.x {
-                    let p = ivec3(x, y, z);
-                    let kind = self.cells[self.index(p)];
-                    if kind == 0 {
-                        continue;
-                    }
-                    let mut neighbors = 0;
-                    for step in [
-                        IVec3::X,
-                        IVec3::Y,
-                        IVec3::Z,
-                        -IVec3::X,
-                        -IVec3::Y,
-                        -IVec3::Z,
-                    ] {
-                        neighbors += (self.get(p + step) != 0) as u8;
-                    }
-                    if neighbors < 6 {
-                        visit(p, kind, neighbors);
-                    }
-                }
-            }
+    // Merge only like materials for drawing. The shader still evaluates
+    // every visible joint and every cell's tint in the original grid space.
+    pub fn render_boxes(&self) -> Vec<BlockBox> {
+        let mut result = Vec::new();
+        for kind in [1, 2] {
+            let cells = self
+                .cells
+                .iter()
+                .map(|&value| if value == kind { kind } else { 0 })
+                .collect();
+            result.extend(self.partition(cells, self.dim.max_element()));
         }
+        result
     }
 
     // A 0/1 breadth-first search: upward loads cost nothing, each sideways
@@ -407,6 +394,36 @@ mod tests {
         let lost: usize = pieces.dropped.iter().map(|b| b.count()).sum();
         assert!(hit > 0 && lost >= 9);
         assert_eq!(g.count() + hit + lost, before);
+    }
+
+    #[test]
+    fn merged_render_boxes_are_an_exact_partition_before_and_after_damage() {
+        for scene in Scene::ALL {
+            let mut grid = scene.build();
+            for phase in 0..2 {
+                let mut coverage = vec![0; grid.cells.len()];
+                let boxes = grid.render_boxes();
+                if phase == 0 {
+                    assert!(boxes.len() * 30 < grid.count());
+                }
+                for b in boxes {
+                    let kind = grid.get(b.min);
+                    assert_ne!(kind, 0);
+                    for y in 0..b.size.y {
+                        for z in 0..b.size.z {
+                            for x in 0..b.size.x {
+                                let i = grid.index(b.min + ivec3(x, y, z));
+                                assert_eq!(coverage[i], 0);
+                                coverage[i] = kind;
+                            }
+                        }
+                    }
+                }
+                assert_eq!(coverage, grid.cells);
+                let p = grid.origin + vec3(4., 4., 4.);
+                grid.fracture(p, 7.);
+            }
+        }
     }
 
     #[test]

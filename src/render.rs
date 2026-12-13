@@ -299,17 +299,15 @@ impl Renderer {
     fn anchored(&mut self, ctx: &mut Context, sim: &Sandbox) {
         let out = &mut self.static_blocks.instances;
         out.clear();
-        sim.grid.for_surface(|p, kind, neighbors| {
-            let shade = 0.995 + 0.09 * (noise((p.x + p.y * 911 + p.z * 17_471) as u32) - 0.5)
-                - (neighbors as f32 - 4.) * 0.012;
+        for b in sim.grid.render_boxes() {
             out.push(Instance::new(
-                sim.grid.origin + p.as_vec3() + 0.5,
-                Vec3::ONE,
+                b.center(sim.grid.origin),
+                b.size.as_vec3(),
                 Quat::IDENTITY,
-                kind as f32,
-                shade,
+                sim.grid.get(b.min) as f32,
+                0.995,
             ));
-        });
+        }
         self.static_blocks.upload(ctx);
     }
 
@@ -317,31 +315,15 @@ impl Renderer {
         let pieces = &mut self.chunks.instances;
         pieces.clear();
         sim.for_rubble(|block, center, rotation| {
-            let offset = block.size.as_vec3() * 0.5;
-            for y in 0..block.size.y {
-                for z in 0..block.size.z {
-                    for x in 0..block.size.x {
-                        if x > 0
-                            && x < block.size.x - 1
-                            && y > 0
-                            && y < block.size.y - 1
-                            && z > 0
-                            && z < block.size.z - 1
-                        {
-                            continue;
-                        }
-                        let local = vec3(x as f32, y as f32, z as f32) + 0.5 - offset;
-                        let shade = 0.92 + noise(pieces.len() as u32) * 0.12;
-                        pieces.push(Instance::new(
-                            center + rotation * local,
-                            Vec3::splat(0.988),
-                            rotation,
-                            3.,
-                            shade,
-                        ));
-                    }
-                }
-            }
+            let seed = block.min.x + 911 * block.min.y + 17_471 * block.min.z;
+            let tint = 0.955 + noise(seed as u32) * 0.05;
+            pieces.push(Instance::new(
+                center,
+                block.size.as_vec3() - 0.02,
+                rotation,
+                3.,
+                tint,
+            ));
         });
         self.chunks.upload(ctx);
         self.balls.instances.clear();
@@ -357,7 +339,14 @@ impl Renderer {
         self.balls.upload(ctx);
     }
 
-    pub fn draw(&mut self, ctx: &mut Context, sim: &Sandbox, camera: &Orbit, aspect: f32) {
+    pub fn draw(
+        &mut self,
+        ctx: &mut Context,
+        sim: &Sandbox,
+        camera: &Orbit,
+        aspect: f32,
+        target: Option<RenderPass>,
+    ) {
         let key = (sim.stats.total, sim.stats.broken);
         let rebuild = self.cached != Some(key);
         if rebuild {
@@ -391,7 +380,7 @@ impl Renderer {
             self.balls.draw(ctx, true);
             ctx.end_render_pass();
         }
-        ctx.begin_default_pass(PassAction::clear_color(0.792, 0.827, 0.841, 1.));
+        ctx.begin_pass(target, PassAction::clear_color(0.792, 0.827, 0.841, 1.));
         ctx.apply_pipeline(&self.scene_pipe);
         let u = Uniforms {
             view_proj: camera.view_proj(aspect).to_cols_array(),
@@ -432,6 +421,16 @@ pub fn capture(path: &str) -> Result<(), Box<dyn std::error::Error>> {
             image.as_mut_ptr().cast(),
         );
     }
+    save(path, w, h, image)
+}
+
+pub fn save(
+    path: &str,
+    w: usize,
+    h: usize,
+    mut image: Vec<u8>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(image.len(), w * h * 4);
     let mut out = BufWriter::new(std::fs::File::create(path)?);
     let mut enc = png::Encoder::new(&mut out, w as u32, h as u32);
     enc.set_color(png::ColorType::Rgba);

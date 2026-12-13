@@ -1,6 +1,6 @@
 use crate::paint::{Paint, Tint};
 use glam::{vec2, Vec2};
-use miniquad::Context;
+use miniquad::{Context, RenderPass};
 use physics_destruction_sim::{
     grid::Scene,
     sim::{Stats, MAX_SIZE, MIN_SIZE},
@@ -336,7 +336,14 @@ impl Hud {
         }
     }
 
-    pub fn draw(&mut self, ctx: &mut Context, s: &Status, extent: Vec2, mouse: Vec2) {
+    pub fn draw(
+        &mut self,
+        ctx: &mut Context,
+        s: &Status,
+        extent: Vec2,
+        mouse: Vec2,
+        target: Option<RenderPass>,
+    ) {
         self.hits.clear();
         if !s.hidden {
             self.header(s, extent.x, mouse);
@@ -345,7 +352,7 @@ impl Hud {
         if s.show_help {
             self.help(extent, mouse);
         }
-        self.paint.submit(ctx, extent);
+        self.paint.submit(ctx, extent, target);
     }
 }
 

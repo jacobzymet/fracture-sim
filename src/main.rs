@@ -23,6 +23,7 @@ struct Options {
     width: i32,
     height: i32,
     clean: bool,
+    offscreen: bool,
 }
 
 fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Options>, String> {
@@ -34,6 +35,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Options>, Stri
         width: 1280,
         height: 800,
         clean: false,
+        offscreen: false,
     };
     let mut args = args.into_iter();
     while let Some(a) = args.next() {
@@ -55,6 +57,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Options>, Stri
             }
             "--demo" => opt.demo = true,
             "--clean" => opt.clean = true,
+            "--offscreen" => opt.offscreen = true,
             "--ticks" => {
                 opt.ticks = args
                     .next()
@@ -77,12 +80,15 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Options>, Stri
                 }
             }
             "--help" | "-h" => {
-                println!("Physics Destruction Sim\n  --scene atrium|viaduct|wall|terraces\n  --window 1280x800\n  --clean (hide controls)\n  --demo [--ticks N] (start after an example impact)\n  --screenshot PATH.png (draw one frame, save and exit)\n  --smoke (exercise every preset without a display)");
+                println!("Physics Destruction Sim\n  --scene atrium|viaduct|wall|terraces\n  --window 1280x800\n  --clean (hide controls)\n  --demo [--ticks N] (start after an example impact)\n  --screenshot PATH.png (draw one frame, save and exit)\n  --offscreen (write a fixed-size framebuffer with --screenshot)\n  --smoke (exercise every preset without a display)");
                 return Ok(None);
             }
             _ if a.starts_with("-psn_") => {} // Some macOS launch services provide a process serial.
             _ => return Err(format!("Unknown option {a}; try --help.")),
         }
+    }
+    if opt.offscreen && opt.screenshot.is_none() {
+        return Err("--offscreen requires --screenshot PATH.png".into());
     }
     Ok(Some(opt))
 }
@@ -103,6 +109,7 @@ struct App {
     camera: Orbit,
     game: Sandbox,
     screenshot: Option<String>,
+    offscreen: Option<(u32, u32)>,
     previous: Instant,
     fps_start: Instant,
     frames: u32,
@@ -136,12 +143,11 @@ fn aspect() -> f32 {
 }
 
 impl App {
-    fn new(opt: Options) -> Self {
-        let mut ctx = window::new_rendering_backend();
+    fn new(opt: Options, mut ctx: Box<Context>, aspect_ratio: f32) -> Self {
         let renderer = Renderer::new(ctx.as_mut());
         let hud = Hud::new(ctx.as_mut());
         let mut game = Sandbox::new(opt.scene);
-        let camera = Orbit::frame(&game, aspect());
+        let camera = Orbit::frame(&game, aspect_ratio);
         if opt.demo {
             game.example_launch();
             for _ in 0..opt.ticks {
@@ -157,6 +163,9 @@ impl App {
             camera,
             game,
             screenshot: opt.screenshot,
+            offscreen: opt
+                .offscreen
+                .then_some((opt.width as u32, opt.height as u32)),
             previous: now,
             fps_start: now,
             frames: 0,
@@ -173,6 +182,51 @@ impl App {
             shift: false,
             arrow: [false; 4],
         }
+    }
+
+    fn draw_to(&mut self, size: Vec2, target: Option<RenderPass>) {
+        self.renderer.draw(
+            self.ctx.as_mut(),
+            &self.game,
+            &self.camera,
+            size.x / size.y,
+            target,
+        );
+        let state = Status {
+            stats: self.game.stats,
+            scene: self.game.scene,
+            paused: self.paused,
+            size: self.radius,
+            speed: self.speed,
+            fps: self.fps,
+            show_help: self.help,
+            hidden: self.hidden,
+        };
+        self.hud
+            .draw(self.ctx.as_mut(), &state, size, self.mouse, target);
+    }
+
+    // Use actual scene shaders, geometry and HUD even without a window drawable.
+    fn capture_offscreen(&mut self, w: u32, h: u32) -> Result<(), Box<dyn std::error::Error>> {
+        let params = TextureParams {
+            width: w,
+            height: h,
+            ..Default::default()
+        };
+        let color = self.ctx.new_render_texture(params);
+        let depth = self.ctx.new_render_texture(TextureParams {
+            format: TextureFormat::Depth,
+            ..params
+        });
+        let target = self.ctx.new_render_pass(color, Some(depth));
+        let size = vec2(w as f32, h as f32);
+        self.draw_to(size / ui::scale(size, 1.), Some(target));
+        let mut pixels = vec![0; (w * h * 4) as usize];
+        self.ctx.texture_read_pixels(color, &mut pixels);
+        let path = self.screenshot.as_deref().ok_or("missing capture path")?;
+        render::save(path, w as usize, h as usize, pixels)?;
+        println!("Saved {path}");
+        Ok(())
     }
 
     fn action(&mut self, action: Action) {
@@ -287,20 +341,15 @@ impl EventHandler for App {
     }
 
     fn draw(&mut self) {
-        self.renderer
-            .draw(self.ctx.as_mut(), &self.game, &self.camera, aspect());
-        let state = Status {
-            stats: self.game.stats,
-            scene: self.game.scene,
-            paused: self.paused,
-            size: self.radius,
-            speed: self.speed,
-            fps: self.fps,
-            show_help: self.help,
-            hidden: self.hidden,
-        };
-        self.hud
-            .draw(self.ctx.as_mut(), &state, extent(), self.mouse);
+        if let Some((w, h)) = self.offscreen {
+            if let Err(err) = self.capture_offscreen(w, h) {
+                eprintln!("Offscreen rendering failed: {err}");
+                std::process::exit(1);
+            }
+            window::order_quit();
+            return;
+        }
+        self.draw_to(extent(), None);
         self.refresh_cursor();
         if let Some(path) = self.screenshot.take() {
             if let Err(err) = render::capture(&path) {
@@ -444,16 +493,28 @@ fn main() {
             std::process::exit(2);
         }
     };
+    let sample_count = match display::sample_count() {
+        Ok(n) => n,
+        #[cfg(target_os = "macos")]
+        Err(_) if opt.screenshot.is_some() => {
+            if let Err(e) = display::mac_capture(opt) {
+                eprintln!("CGL capture failed: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
     let conf = conf::Conf {
         window_title: "Physics Destruction Sim".into(),
         window_width: opt.width,
         window_height: opt.height,
         window_resizable: true,
         high_dpi: true,
-        sample_count: display::sample_count().unwrap_or_else(|err| {
-            eprintln!("{err}");
-            std::process::exit(1);
-        }),
+        sample_count,
         platform: conf::Platform {
             swap_interval: Some(1),
             linux_wm_class: "physics-destruction-sim",
@@ -462,5 +523,7 @@ fn main() {
         icon: None,
         ..Default::default()
     };
-    start(conf, move || Box::new(App::new(opt)));
+    start(conf, move || {
+        Box::new(App::new(opt, window::new_rendering_backend(), aspect()))
+    });
 }

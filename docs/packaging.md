@@ -48,10 +48,13 @@ compiler or linker output across OS image and SDK revisions.
   macOS signature if applicable, then runs the **extracted executable** with
   `--smoke`. A nonzero exit, timeout or missing success marker fails the job.
 - After the ZIP is uploaded, each native job also tries to capture a frame from
-  the extracted app. The summary reports **native graphics** separately and a
-  validated frame is attached if available. This probe is optional: hosted VMs
-  may lack a suitable OpenGL driver. A missing preview means unverified, not
-  necessarily a VM issue. Inspect the probe log before distributing a build.
+  the extracted app. If the runner has no accelerated context, macOS can use
+  offscreen software CGL and Windows retries with a checksum-pinned Mesa
+  llvmpipe driver in a disposable directory. The Windows ZIP itself is not
+  modified. The summary and PNG filenames distinguish software previews from
+  normal window captures. This probe is optional because hosted VMs may lack
+  OpenGL. A missing preview means unverified, not necessarily a VM issue.
+  Inspect the probe log before distributing a build.
 - The required Linux job checks desktop GLSL with the Khronos validator,
   launches the application under Xvfb using software OpenGL and
   checks that `--screenshot preview.png` produced a nonuniform image. The PNG is
