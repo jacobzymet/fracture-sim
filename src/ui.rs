@@ -3,7 +3,7 @@ use glam::{vec2, Vec2};
 use miniquad::{Context, RenderPass};
 use physics_destruction_sim::{
     grid::Scene,
-    sim::{Stats, MAX_SIZE, MIN_SIZE},
+    sim::{Sphere, Stats},
 };
 
 const BAR: Tint = [0.093, 0.105, 0.115, 1.];
@@ -23,6 +23,52 @@ pub const SPEEDS: [f32; 4] = [1., 0.5, 0.25, 0.1];
 type Rect = [f32; 4];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Param {
+    Size,
+    Velocity,
+    Weight,
+}
+impl Param {
+    const ALL: [Param; 3] = [Param::Size, Param::Velocity, Param::Weight];
+    fn range(self) -> (f32, f32) {
+        match self {
+            Self::Size => Sphere::SIZE,
+            Self::Velocity => Sphere::SPEED,
+            Self::Weight => Sphere::WEIGHT,
+        }
+    }
+    fn read(self, s: Sphere) -> f32 {
+        match self {
+            Self::Size => s.radius,
+            Self::Velocity => s.speed,
+            Self::Weight => s.weight,
+        }
+    }
+    fn assign(self, s: &mut Sphere, x: f32) {
+        let (min, max) = self.range();
+        let n = ((x * 20.).round() / 20.).clamp(min, max);
+        match self {
+            Self::Size => s.radius = n,
+            Self::Velocity => s.speed = n,
+            Self::Weight => s.weight = n,
+        }
+    }
+    pub fn step(self, s: &mut Sphere, delta: f32) {
+        self.assign(
+            s,
+            self.read(*s) + delta * if self == Self::Velocity { 0.05 } else { 0.1 },
+        );
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Self::Size => "Size",
+            Self::Velocity => "Speed",
+            Self::Weight => "Weight",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
     View,
     None,
@@ -32,9 +78,8 @@ pub enum Action {
     Reset,
     Step,
     Speed,
-    Size,
-    Smaller,
-    Bigger,
+    Change(Param),
+    Camera,
     Help,
     Frame,
 }
@@ -44,7 +89,9 @@ pub struct Status {
     pub stats: Stats,
     pub scene: Scene,
     pub paused: bool,
-    pub size: f32,
+    pub sphere: Sphere,
+    pub first_person: bool,
+    pub captured: bool,
     pub speed: usize,
     pub fps: u32,
     pub show_help: bool,
@@ -122,7 +169,7 @@ fn previews() -> &'static [Preview; Scene::ALL.len()] {
 pub struct Hud {
     paint: Paint,
     hits: Vec<(Action, Rect)>,
-    track: Rect,
+    track: [Rect; 3],
 }
 
 impl Hud {
@@ -130,7 +177,7 @@ impl Hud {
         Self {
             paint: Paint::new(ctx),
             hits: Vec::new(),
-            track: [0.; 4],
+            track: [[0.; 4]; 3],
         }
     }
 
@@ -142,10 +189,11 @@ impl Hud {
             .unwrap_or(Action::View)
     }
 
-    pub fn size_at(&self, x: f32) -> f32 {
-        let fraction = ((x - self.track[0]) / self.track[2].max(1.)).clamp(0., 1.);
-        (((MIN_SIZE + (MAX_SIZE - MIN_SIZE) * fraction) * 20.).round() / 20.)
-            .clamp(MIN_SIZE, MAX_SIZE)
+    pub fn adjust(&self, kind: Param, x: f32, s: &mut Sphere) {
+        let track = self.track[kind as usize];
+        let t = ((x - track[0]) / track[2].max(1.)).clamp(0., 1.);
+        let (lo, hi) = kind.range();
+        kind.assign(s, lo + (hi - lo) * t);
     }
 
     fn button(&mut self, r: Rect, action: Action, p: Vec2) -> bool {
@@ -202,33 +250,72 @@ impl Hud {
         self.paint.line([x + 84., 26.], [x + 88., 30.], 1.6, QUIET);
         self.paint.line([x + 88., 30.], [x + 92., 26.], 1.6, QUIET);
         x += if compact { 104. } else { 116. };
-        let width = if compact { 122. } else { 142. };
-        self.button([x + 35., 10., width, 36.], Action::Browse, p);
+        let short = w < 920.;
+        let width = if short {
+            105.
+        } else if compact {
+            122.
+        } else {
+            142.
+        };
+        let gap = if short { 0. } else { 35. };
+        self.button([x + gap, 10., width, 36.], Action::Browse, p);
         self.paint.centered(
             s.scene.name(),
-            x + 35. + width * 0.5,
+            x + gap + width * 0.5,
             27.,
             14.,
             true,
             ACCENT,
         );
-        for (origin, step) in [(x, -1), (x + width + 35., 1)] {
-            self.button(
-                [origin, 10., 35., 36.],
-                Action::Choose(s.scene.offset(step)),
-                p,
-            );
-            let dx = step as f32 * 2.5;
-            for v in [-1., 1.] {
-                self.paint.line(
-                    [origin + 17.5 - dx, 28. + v * 5.],
-                    [origin + 17.5 + dx, 28.],
-                    1.7,
-                    QUIET,
+        if !short {
+            for (origin, step) in [(x, -1), (x + width + 35., 1)] {
+                self.button(
+                    [origin, 10., 35., 36.],
+                    Action::Choose(s.scene.offset(step)),
+                    p,
                 );
+                let dx = step as f32 * 2.5;
+                for v in [-1., 1.] {
+                    self.paint.line(
+                        [origin + 17.5 - dx, 28. + v * 5.],
+                        [origin + 17.5 + dx, 28.],
+                        1.7,
+                        QUIET,
+                    );
+                }
             }
         }
-
+        let mode_x = x + 2. * gap + width + if short { 2. } else { 10. };
+        let button_w = if short { 100. } else { 122. };
+        self.button([mode_x, 10., button_w, 36.], Action::Camera, p);
+        let mode = if s.first_person {
+            "First person"
+        } else {
+            "Orbit"
+        };
+        self.paint.centered(
+            mode,
+            mode_x + (button_w - 21.) * 0.5,
+            27.,
+            if short { 12. } else { 14. },
+            true,
+            PAPER,
+        );
+        let chip = mode_x + button_w - 21.;
+        self.paint.pill([chip - 9., 18., 18., 20.], 3., LINE);
+        self.paint.centered("V", chip, 27.5, 11., true, PAPER);
+        if w - mode_x - button_w > 570. {
+            let hint = if s.captured {
+                "Esc for controls"
+            } else if s.first_person {
+                "Click to look around"
+            } else {
+                "WASD to move"
+            };
+            self.paint
+                .text(hint, mode_x + button_w + 8., 27., 13., false, QUIET);
+        }
         let q = w - 34.;
         self.button([q - 17., 11., 34., 34.], Action::Help, p);
         self.paint.disc(q, 28., 10., LINE);
@@ -290,43 +377,6 @@ impl Hud {
         self.hits.push((Action::None, [0., y, w, FOOT]));
         self.paint.rect(0., y, w, FOOT, BAR);
         let c = y + 34.;
-        let compact = w < 1100.;
-        let rail = if compact { 112. } else { 155. };
-        let start = if compact { 138. } else { 153. };
-        self.paint
-            .text("Sphere size", 20., c - 1., 14., true, PAPER);
-        self.button([start - 36., c - 15., 30., 30.], Action::Smaller, p);
-        self.paint
-            .line([start - 27., c], [start - 15., c], 1.6, QUIET);
-        self.button([start + rail + 6., c - 15., 30., 30.], Action::Bigger, p);
-        self.paint
-            .line([start + rail + 15., c], [start + rail + 27., c], 1.6, QUIET);
-        self.paint.line(
-            [start + rail + 21., c - 6.],
-            [start + rail + 21., c + 6.],
-            1.6,
-            QUIET,
-        );
-        self.track = [start, c - 14., rail, 28.];
-        let hit = [start - 5., c - 14., rail + 10., 28.];
-        self.hits.push((Action::Size, hit));
-        let fill = rail * (s.size - MIN_SIZE) / (MAX_SIZE - MIN_SIZE);
-        self.paint.rect(start, c - 1.5, rail, 3., LINE);
-        self.paint.rect(start, c - 1.5, fill, 3., ACCENT);
-        self.paint.disc(
-            start + fill,
-            c,
-            if contains(hit, p) { 8. } else { 6.5 },
-            PAPER,
-        );
-        let value = if (s.size * 10. - (s.size * 10.).round()).abs() < 0.0001 {
-            format!("{:.1}", s.size)
-        } else {
-            format!("{:.2}", s.size)
-        };
-        self.paint
-            .text(&value, start + rail + 43., c - 1., 15., true, ACCENT);
-        let end = start + rail + 96.;
         let st = s.stats;
         let layout = if w < 900. {
             [92., 89., 103., 81., 56.]
@@ -334,15 +384,53 @@ impl Hud {
             [102., 100., 119., 98., 63.]
         };
         let mut x = w - layout.iter().sum::<f32>();
-        if x - end > 283. {
-            self.paint.rect(end, c - 13., 1., 26., LINE);
-            let text = if w > 1330. {
-                "Click to launch   ·   Drag to orbit   ·   Scroll to zoom"
+        let gap = if w < 925. { 18. } else { 30. };
+        let rail = ((x - 58. - 2. * gap) / 3.).min(183.);
+        for (i, kind) in Param::ALL.into_iter().enumerate() {
+            let start = 20. + i as f32 * (rail + gap);
+            let center = y + 46.;
+            let (lo, hi) = kind.range();
+            let raw = kind.read(s.sphere);
+            let u = (raw - lo) / (hi - lo);
+            let value = if kind == Param::Size {
+                format!("{raw:.2}")
+            } else {
+                format!("{raw:.2}×")
+            };
+            let font = if rail < 98. { 12. } else { 13. };
+            self.paint
+                .text(kind.name(), start, y + 21., font, true, PAPER);
+            self.paint.text(
+                &value,
+                start + rail - self.paint.width(&value, font, true),
+                y + 21.,
+                font,
+                true,
+                ACCENT,
+            );
+            self.track[i] = [start, center - 13., rail, 26.];
+            let hit = [start - 6., center - 14., rail + 12., 28.];
+            self.hits.push((Action::Change(kind), hit));
+            self.paint.rect(start, center - 1.5, rail, 3., LINE);
+            self.paint.rect(start, center - 1.5, rail * u, 3., ACCENT);
+            self.paint.disc(
+                start + rail * u,
+                center,
+                if contains(hit, p) { 7. } else { 5.5 },
+                PAPER,
+            );
+        }
+        let end = 20. + 3. * rail + 2. * gap;
+        if x - end > 230. {
+            let hint = if s.captured {
+                "WASD move   ·   Q / E down / up"
+            } else if s.first_person {
+                "Click in view to resume"
             } else {
                 "Click to launch   ·   Drag to orbit"
             };
             self.paint
-                .centered(text, (x + end - 18.) * 0.5, c - 1., 13., false, QUIET);
+                .centered(hint, (end + x - 18.) * 0.5, c - 1., 12., false, QUIET);
         }
         self.paint.rect(x - 17., c - 13., 1., 26., LINE);
         for ((label, value), width) in [
@@ -441,8 +529,8 @@ impl Hud {
     }
 
     fn help(&mut self, extent: Vec2, mouse: Vec2) {
-        let w = 486.;
-        let h = 384.;
+        let w = 558.;
+        let h = 410.;
         let x = (extent.x - w) * 0.5;
         let y = (extent.y - h) * 0.5;
         self.hits.push((Action::Help, [0., 0., extent.x, extent.y]));
@@ -458,20 +546,23 @@ impl Hud {
         self.paint.rect(x + 24., y + 58., w - 48., 1., LINE);
         for (i, (name, key)) in [
             ("Launch a sphere", "Click"),
-            ("Orbit", "Drag or arrow keys"),
-            ("Pan", "Shift + drag or middle drag"),
-            ("Zoom", "Scroll or + / −"),
-            ("Change sphere size", "[ and ]"),
+            ("Orbit / first person", "V"),
+            ("Move / faster", "W A S D / Shift"),
+            ("Descend / ascend", "Q / E"),
+            ("Release mouse / resume", "Esc / click in view"),
+            ("Orbit / pan", "Drag / Shift + drag"),
+            ("Zoom in orbit", "Scroll or + / −"),
+            ("Size / speed / weight", "[ ] / J K / N M"),
             ("Pause / advance one step", "Space / period"),
-            ("Change speed", "T"),
-            ("Choose / cycle scenes", "S / Page Up or Down"),
-            ("Reset / reframe view", "R / F"),
+            ("Slow time", "T"),
+            ("Choose / cycle scenes", "Tab / Page Up or Down"),
+            ("Reset / reframe from orbit", "R / F"),
             ("Hide controls / show this guide", "H / ?"),
         ]
         .iter()
         .enumerate()
         {
-            let cy = y + 84. + i as f32 * 29.;
+            let cy = y + 80. + i as f32 * 25.;
             self.paint.text(name, x + 24., cy, 14., false, QUIET);
             self.paint.text(
                 key,
@@ -496,6 +587,11 @@ impl Hud {
         if !s.hidden {
             self.header(s, extent.x, mouse);
             self.footer(s, extent, mouse);
+            if s.captured {
+                let c = extent * 0.5;
+                self.paint.disc(c.x, c.y, 2.9, [0.05, 0.05, 0.08, 0.68]);
+                self.paint.disc(c.x, c.y, 1.5, PAPER);
+            }
         }
         if let Some(focus) = s.browsing {
             self.browser(extent, mouse, s.scene, focus);
@@ -509,6 +605,23 @@ impl Hud {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sphere_controls_reach_endpoints_and_do_not_change_each_other() {
+        let mut sphere = Sphere::default();
+        for param in Param::ALL {
+            let old = sphere;
+            param.assign(&mut sphere, -3.);
+            assert_eq!(param.read(sphere), param.range().0);
+            param.assign(&mut sphere, 500.);
+            assert_eq!(param.read(sphere), param.range().1);
+            for other in Param::ALL {
+                if param != other {
+                    assert_eq!(other.read(sphere), other.read(old));
+                }
+            }
+        }
+    }
+
     #[test]
     fn browser_previews_match_their_scenes_and_fit_one_draw() {
         let mut total = 0;

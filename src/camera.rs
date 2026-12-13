@@ -1,9 +1,19 @@
 use glam::{vec2, vec3, Mat4, Vec2, Vec3};
-use physics_destruction_sim::{grid::Scene, sim::Sandbox};
+use physics_destruction_sim::{
+    grid::{Grid, Scene},
+    sim::Sandbox,
+};
 
 const FOV: f32 = 34_f32.to_radians();
 pub const NEAR: f32 = 0.6;
 pub const FAR: f32 = 2600.;
+
+#[derive(Clone, Copy)]
+struct Walk {
+    eye: Vec3,
+    yaw: f32,
+    pitch: f32,
+}
 
 #[derive(Clone, Copy)]
 pub struct Orbit {
@@ -12,6 +22,7 @@ pub struct Orbit {
     pub pitch: f32,
     pub distance: f32,
     home: f32,
+    walk: Option<Walk>,
     pub fitted: Option<Vec2>,
 }
 
@@ -41,6 +52,7 @@ impl Orbit {
             pitch,
             distance: 1.,
             home: 1.,
+            walk: None,
             fitted: Some(extent),
         };
         let out = orbit.out();
@@ -62,26 +74,75 @@ impl Orbit {
         orbit.home = home;
         orbit
     }
+    pub fn first_person(&self) -> bool {
+        self.walk.is_some()
+    }
+    pub fn toggle(&mut self, game: &Sandbox) {
+        if self.walk.is_some() {
+            self.walk = None;
+            return;
+        }
+        let dim = game.grid.dim.as_vec3();
+        let setback = (dim.y * 0.63).clamp(31., 128.);
+        self.walk = Some(Walk {
+            eye: vec3(0., 6., dim.z * 0.5 + setback),
+            yaw: 0.,
+            pitch: -((dim.y * 0.40 - 6.) / setback).atan().clamp(0.08, 0.58),
+        });
+    }
+    pub fn walk(&mut self, move_by: Vec3, grid: &Grid) {
+        let Some(view) = &mut self.walk else { return };
+        let forward = vec3(-view.yaw.sin(), 0., -view.yaw.cos());
+        let right = forward.cross(Vec3::Y);
+        let movement = right * move_by.x + Vec3::Y * move_by.y + forward * move_by.z;
+        // Sweep camera clearance along each axis. Sliding along an occupied
+        // surface remains possible without passing through it.
+        for axis in 0..3 {
+            let mut end = view.eye;
+            end[axis] += movement[axis];
+            end = end.clamp(vec3(-540., 3., -540.), vec3(540., 460., 540.));
+            if end != view.eye && grid.contact(view.eye, end, 0.8).is_none() {
+                view.eye = end;
+            }
+        }
+    }
     pub fn out(&self) -> Vec3 {
-        let (s, c) = self.pitch.sin_cos();
-        vec3(c * self.yaw.sin(), s, c * self.yaw.cos())
+        let (yaw, pitch) = self
+            .walk
+            .map_or((self.yaw, self.pitch), |v| (v.yaw, v.pitch));
+        let (s, c) = pitch.sin_cos();
+        vec3(c * yaw.sin(), s, c * yaw.cos())
     }
     pub fn eye(&self) -> Vec3 {
-        self.focus + self.out() * self.distance
+        self.walk
+            .map_or_else(|| self.focus + self.out() * self.distance, |view| view.eye)
+    }
+    fn fov(&self) -> f32 {
+        if self.first_person() {
+            67_f32.to_radians()
+        } else {
+            FOV
+        }
     }
     pub fn view_proj(&self, aspect: f32) -> Mat4 {
-        Mat4::perspective_rh_gl(FOV, aspect.max(0.01), NEAR, FAR)
-            * Mat4::look_at_rh(self.eye(), self.focus, Vec3::Y)
+        let near = if self.first_person() { 0.12 } else { NEAR };
+        Mat4::perspective_rh_gl(self.fov(), aspect.max(0.01), near, FAR)
+            * Mat4::look_to_rh(self.eye(), -self.out(), Vec3::Y)
     }
     pub fn ray(&self, screen: Vec2, extent: Vec2) -> Vec3 {
         let ndc = (screen / extent * 2. - 1.) * vec2(1., -1.);
         let out = self.out();
         let right = Vec3::Y.cross(out).normalize();
         let up = out.cross(right);
-        let tangent = (FOV / 2.).tan();
+        let tangent = (self.fov() / 2.).tan();
         (-out + (right * ndc.x * (extent.x / extent.y) + up * ndc.y) * tangent).normalize()
     }
     pub fn rotate(&mut self, delta: Vec2) {
+        if let Some(view) = &mut self.walk {
+            view.yaw = (view.yaw - delta.x * 0.0027).rem_euclid(std::f32::consts::TAU);
+            view.pitch = (view.pitch + delta.y * 0.0027).clamp(-1.54, 1.54);
+            return;
+        }
         self.fitted = None;
         self.yaw = (self.yaw - delta.x * 0.006).rem_euclid(std::f32::consts::TAU);
         self.pitch = (self.pitch + delta.y * 0.006).clamp(0.015, 1.53);
@@ -106,6 +167,29 @@ impl Orbit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_person_preserves_orbit_and_respects_solid_blocks() {
+        let sim = Sandbox::new(Scene::Wall);
+        let extent = vec2(1280., 800.);
+        let mut view = Orbit::frame(&sim, extent);
+        let orbit = view.eye();
+        view.toggle(&sim);
+        let start = view.eye();
+        view.walk(vec3(0., 0., 10.), &sim.grid);
+        assert!(view.eye().z < start.z - 9.);
+        for _ in 0..80 {
+            view.walk(vec3(0., 0., 1.), &sim.grid);
+        }
+        assert!(view.eye().z >= 2.);
+        let before = view.eye();
+        view.rotate(vec2(190., -140.));
+        assert!(view.eye() == before && view.ray(extent * 0.5, extent).x > 0.3);
+        view.walk(vec3(1., 9., 0.), &sim.grid);
+        assert!(view.eye().y > before.y + 8.);
+        view.toggle(&sim);
+        assert_eq!(orbit, view.eye());
+    }
 
     #[test]
     fn screen_ray_round_trip() {

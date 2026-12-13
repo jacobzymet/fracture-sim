@@ -1,6 +1,6 @@
 # Fracture guide
 
-A native 3D block sandbox for Windows and macOS. Click to launch a sphere, drag to look around, and slow time to watch separate pieces fall and collide. Everything runs locally. There is no server, login, or runtime asset download.
+A native 3D block sandbox for Windows and macOS. Walk between towers or orbit the scene, launch a sphere from your viewpoint, and slow time to watch the pieces fall and collide. Everything runs locally. There is no server, login, or runtime asset download.
 
 ## Run
 
@@ -16,26 +16,32 @@ Use an up-to-date desktop OpenGL driver with instancing (OpenGL 3.3 or later). O
 
 ## First run
 
-Open **Scenes** or press `S`. Try **Screen wall** for a first impact, **Balance** to watch a stack tumble, or **Skyline** to explore nine towers containing over a million blocks. The diagrams and counts in the picker come from the same grids as the simulation.
+Open **Scenes** or press `Tab`. Try **Screen wall** for a first impact, **Balance** to watch a stack tumble, or **Skyline** to explore nine towers containing over a million blocks. The diagrams and counts in the picker come from the same grids as the simulation.
 
 | Action | Mouse / keyboard |
 | --- | --- |
-| Launch | Click in the view |
+| Launch from your viewpoint | Click in the orbit view, or click while looking around in first person |
+| First person / orbit | `V` or the camera button in the header |
+| Move and look around | `W` / `A` / `S` / `D` and mouse. Movement keys enter first person automatically. |
+| Descend / ascend · move faster | `Q` / `E` · hold `Shift` |
+| Free the cursor / resume mouse look | `Esc` or right-click · click the view to resume |
 | Orbit | Drag with the left or right button, or use the arrow keys |
 | Pan | Shift-drag or middle-drag |
 | Zoom / fit scene | Scroll or `+` / `-` · `F` to fit |
-| Adjust radius | Drag the size slider, use its buttons, or press `[` / `]` |
+| Adjust size | Drag Size, press `[` / `]`, or scroll in first person |
+| Adjust launch speed | Drag Speed or use `J` / `K` |
+| Adjust sphere weight | Drag Weight or use `N` / `M` |
 | Pause / resume | `Space` |
 | Pause and advance one physics tick | `.` |
 | Cycle 1×, 0.5×, 0.25×, 0.1× | `T` |
 | Reset blocks, preserving view and settings | `R` |
-| Choose a scene | `S`, then click a tile or use arrows and `Enter`. `Esc` cancels. |
+| Choose a scene | `Tab`, then click a tile or use arrows and `Enter`. `Esc` cancels. |
 | Previous / next scene | Header arrows or `Page Up` / `Page Down` |
 | Jump to the first ten scenes | `1`–`9`, then `0` for Vaulted hall |
 | Hide / restore interface | `H` |
 | Open controls | `?` or `F1` · `Esc` to close |
 
-A launch while paused waits for the next step or resume. Opening either the controls guide or scene picker temporarily stops the simulation. Switching scenes starts a fresh sandbox, keeping the current sphere size, speed and pause setting.
+Speed and Weight are independent game multipliers for the **next** sphere. Click, drag or scroll on any slider. `T` changes the flow of time, not the speed of a new launch. You can move the camera while paused. A launch while paused waits for the next step or resume. Opening either the controls guide or scene picker temporarily stops the simulation. Switching scenes starts a fresh sandbox, keeping your sphere settings, time scale and pause setting.
 
 ## What the numbers mean
 
@@ -72,6 +78,6 @@ cargo run --release --locked -- --scene balance --demo --ticks 143 --window 1280
 
 The smoke run needs no display. It launches one sphere in each preset, advances 135 steps, checks that blocks detached, and checks bookkeeping and finite positions. It reports physics-only timings, **not FPS**. The profile example separates setup, collider counts, grouping work, impact cost and peak awake bodies for the same short runs. These are example workloads, not worst-case limits.
 
-The screenshot command uses the actual renderer, saves a PNG and exits. On a Mac VM that offers only a software OpenGL format it renders the same scene and interface into an offscreen framebuffer. This verifies the rendering path, not interactive window support. Use `--clean` to hide the interface, or omit `--demo` to capture the initial state. `--scene` accepts the names in the table or numbers `1` to `12`.
+The screenshot command uses the actual renderer, saves a PNG and exits. On a Mac VM that offers only a software OpenGL format it renders the same scene and interface into an offscreen framebuffer. This verifies the rendering path, not interactive window support. Use `--first-person` to start at street level with a free cursor, `--clean` to hide the interface, or omit `--demo` to capture the initial state. `--scene` accepts the names in the table or numbers `1` to `12`.
 
 Built with Rust, [Rapier](https://rapier.rs/), [Miniquad](https://github.com/not-fl3/miniquad) and embedded [Open Sans subsets](../assets/FONT-LICENSE.txt).

@@ -1,24 +1,26 @@
 mod camera;
 mod display;
+mod focus;
 mod paint;
 mod render;
 mod ui;
 
 use camera::Orbit;
-use glam::{vec2, Vec2};
+use glam::{vec2, Vec2, Vec3};
 use miniquad::*;
 use physics_destruction_sim::{
     grid::Scene,
-    sim::{self, Sandbox, DEFAULT_SIZE, DT, MAX_SIZE, MIN_SIZE},
+    sim::{self, Sandbox, Sphere, DT},
 };
 use render::Renderer;
 use std::time::Instant;
-use ui::{Action, Hud, Status, SPEEDS};
+use ui::{Action, Hud, Param, Status, SPEEDS};
 
 struct Options {
     scene: Scene,
     screenshot: Option<String>,
     demo: bool,
+    first_person: bool,
     ticks: u32,
     width: i32,
     height: i32,
@@ -31,6 +33,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Options>, Stri
         scene: Scene::Atrium,
         screenshot: None,
         demo: false,
+        first_person: false,
         ticks: 64,
         width: 1280,
         height: 800,
@@ -52,6 +55,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Options>, Stri
                     .ok_or_else(|| format!("Unknown scene '{name}'. Try --help."))?;
             }
             "--demo" => opt.demo = true,
+            "--first-person" => opt.first_person = true,
             "--clean" => opt.clean = true,
             "--offscreen" => opt.offscreen = true,
             "--ticks" => {
@@ -77,7 +81,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Options>, Stri
             }
             "--help" | "-h" => {
                 let ids = Scene::ALL.map(|s| s.id()).join("|");
-                println!("Physics Destruction Sim\n  --scene {ids}\n  --window 1280x800\n  --clean (hide controls)\n  --demo [--ticks N] (start after an example impact)\n  --screenshot PATH.png (draw one frame, save and exit)\n  --offscreen (write a fixed-size framebuffer with --screenshot)\n  --smoke (exercise every preset without a display)");
+                println!("Physics Destruction Sim\n  --scene {ids}\n  --window 1280x800\n  --first-person (start in free view)\n  --clean (hide controls)\n  --demo [--ticks N] (start after an example impact)\n  --screenshot PATH.png (draw one frame, save and exit)\n  --offscreen (write a fixed-size framebuffer with --screenshot)\n  --smoke (exercise every preset without a display)");
                 return Ok(None);
             }
             _ if a.starts_with("-psn_") => {} // Some macOS launch services provide a process serial.
@@ -96,7 +100,7 @@ enum Drag {
     Pending(Vec2),
     Orbit,
     Pan,
-    Size,
+    Slider(Param),
 }
 
 struct App {
@@ -117,7 +121,9 @@ struct App {
     help: bool,
     browsing: Option<Scene>,
     hidden: bool,
-    radius: f32,
+    sphere: Sphere,
+    captured: bool,
+    movement: [bool; 6],
     drag: Drag,
     mouse: Vec2,
     cursor: CursorIcon,
@@ -140,7 +146,10 @@ impl App {
         let renderer = Renderer::new(ctx.as_mut());
         let hud = Hud::new(ctx.as_mut());
         let mut game = Sandbox::new(opt.scene);
-        let camera = Orbit::frame(&game, viewport);
+        let mut camera = Orbit::frame(&game, viewport);
+        if opt.first_person {
+            camera.toggle(&game);
+        }
         if opt.demo {
             game.example_launch();
             for _ in 0..opt.ticks {
@@ -169,7 +178,9 @@ impl App {
             help: false,
             browsing: None,
             hidden: opt.clean,
-            radius: DEFAULT_SIZE,
+            sphere: Sphere::default(),
+            captured: false,
+            movement: [false; 6],
             drag: Drag::Idle,
             mouse: Vec2::splat(-1.),
             cursor: CursorIcon::Default,
@@ -181,7 +192,7 @@ impl App {
     fn draw_to(&mut self, size: Vec2, target: Option<RenderPass>) {
         // Refit on DPI changes and window resizes until the user takes
         // camera control. A deliberate close-up must survive resizing.
-        if self.camera.fitted.is_some_and(|v| v != size) {
+        if !self.camera.first_person() && self.camera.fitted.is_some_and(|v| v != size) {
             self.camera = Orbit::frame(&self.game, size);
         }
         self.renderer.draw(
@@ -195,7 +206,9 @@ impl App {
             stats: self.game.stats,
             scene: self.game.scene,
             paused: self.paused,
-            size: self.radius,
+            sphere: self.sphere,
+            captured: self.captured,
+            first_person: self.camera.first_person(),
             speed: self.speed,
             fps: self.fps,
             show_help: self.help,
@@ -229,9 +242,32 @@ impl App {
         Ok(())
     }
 
+    fn capture(&mut self, active: bool) {
+        let active = active && self.camera.first_person();
+        if self.captured != active {
+            self.captured = active;
+            window::set_cursor_grab(active);
+            window::show_mouse(!active);
+            self.mouse = Vec2::splat(-1.);
+        }
+        self.drag = Drag::Idle;
+        self.arrow = [false; 4];
+        self.movement = [false; 6];
+    }
+    fn switch_view(&mut self) {
+        self.camera.toggle(&self.game);
+        self.capture(self.camera.first_person());
+    }
+    fn move_key(key: KeyCode) -> Option<usize> {
+        use KeyCode::*;
+        [A, D, Q, E, W, S].iter().position(|&k| k == key)
+    }
+
     fn action(&mut self, action: Action) {
         match action {
+            Action::Camera => self.switch_view(),
             Action::Browse => {
+                self.capture(false);
                 self.browsing = if self.browsing.is_some() {
                     None
                 } else {
@@ -245,8 +281,12 @@ impl App {
                 self.browsing = None;
                 self.drag = Drag::Idle;
                 if scene != self.game.scene {
+                    let was_walk = self.camera.first_person();
                     self.game = Sandbox::new(scene);
                     self.camera = Orbit::frame(&self.game, extent());
+                    if was_walk {
+                        self.camera.toggle(&self.game);
+                    }
                     self.renderer.invalidate();
                     self.accumulator = 0.;
                 }
@@ -267,15 +307,15 @@ impl App {
                 self.accumulator = 0.;
             }
             Action::Frame => {
+                self.capture(false);
                 self.camera = Orbit::frame(&self.game, extent());
             }
-            Action::Size => {
-                self.radius = self.hud.size_at(self.mouse.x);
-                self.drag = Drag::Size;
+            Action::Change(kind) => {
+                self.hud.adjust(kind, self.mouse.x, &mut self.sphere);
+                self.drag = Drag::Slider(kind);
             }
-            Action::Smaller => self.radius = (self.radius - 0.25).max(MIN_SIZE),
-            Action::Bigger => self.radius = (self.radius + 0.25).min(MAX_SIZE),
             Action::Help => {
+                self.capture(false);
                 self.browsing = None;
                 self.help = !self.help;
                 self.drag = Drag::Idle;
@@ -287,14 +327,7 @@ impl App {
     fn launch(&mut self, p: Vec2) {
         let direction = self.camera.ray(p, extent());
         let eye = self.camera.eye();
-        self.game.from_view(
-            eye,
-            direction,
-            sim::Sphere {
-                radius: self.radius,
-                ..sim::Sphere::default()
-            },
-        );
+        self.game.from_view(eye, direction, self.sphere);
     }
 
     fn handle_drag(&mut self, delta: Vec2) {
@@ -305,19 +338,22 @@ impl App {
             }
             Drag::Orbit => self.camera.rotate(delta),
             Drag::Pan => self.camera.pan(delta, extent().y),
-            Drag::Size => self.radius = self.hud.size_at(self.mouse.x),
+            Drag::Slider(kind) => self.hud.adjust(kind, self.mouse.x, &mut self.sphere),
             _ => {}
         }
     }
 
     fn refresh_cursor(&mut self) {
+        if self.captured {
+            return;
+        }
         let cursor = match self.drag {
-            Drag::Size => CursorIcon::EWResize,
+            Drag::Slider(_) => CursorIcon::EWResize,
             Drag::Pan | Drag::Orbit => CursorIcon::Move,
             _ => match self.hud.hit(self.mouse) {
                 Action::View => CursorIcon::Crosshair,
                 Action::None => CursorIcon::Default,
-                Action::Size => CursorIcon::EWResize,
+                Action::Change(_) => CursorIcon::EWResize,
                 _ => CursorIcon::Pointer,
             },
         };
@@ -335,6 +371,19 @@ impl EventHandler for App {
         self.previous = now;
         if self.help || self.browsing.is_some() || self.screenshot.is_some() {
             return;
+        }
+        if self.captured && !focus::foreground() {
+            self.capture(false);
+            self.shift = false;
+        }
+        if self.captured {
+            let [a, d, q, e, w, s] = self.movement.map(|v| if v { 1. } else { 0. });
+            let move_by = Vec3::new(d - a, e - q, w - s).normalize_or_zero()
+                * dt
+                * if self.shift { 90. } else { 30. };
+            if move_by != Vec3::ZERO {
+                self.camera.walk(move_by, &self.game.grid);
+            }
         }
         if self.arrow.iter().any(|&v| v) {
             let [left, right, up, down] = self.arrow.map(|v| if v { 1. } else { 0. });
@@ -379,12 +428,28 @@ impl EventHandler for App {
         }
     }
 
+    fn raw_mouse_motion(&mut self, dx: f32, dy: f32) {
+        if self.captured {
+            self.camera.rotate(vec2(dx, dy));
+        }
+    }
     fn mouse_motion_event(&mut self, x: f32, y: f32) {
+        if self.captured {
+            return;
+        }
         let before = self.mouse;
         self.mouse = vec2(x, y) / scale();
         self.handle_drag(self.mouse - before);
     }
     fn mouse_button_down_event(&mut self, btn: MouseButton, x: f32, y: f32) {
+        if self.captured {
+            match btn {
+                MouseButton::Left => self.launch(extent() * 0.5),
+                MouseButton::Right => self.capture(false),
+                _ => {}
+            }
+            return;
+        }
         self.mouse = vec2(x, y) / scale();
         let action = self.hud.hit(self.mouse);
         if action != Action::View {
@@ -392,6 +457,12 @@ impl EventHandler for App {
                 self.action(action);
             }
         } else if !self.help && self.browsing.is_none() {
+            if self.camera.first_person() {
+                if btn == MouseButton::Left {
+                    self.capture(true);
+                }
+                return;
+            }
             self.drag = match btn {
                 MouseButton::Middle => Drag::Pan,
                 MouseButton::Left | MouseButton::Right if self.shift => Drag::Pan,
@@ -402,6 +473,9 @@ impl EventHandler for App {
         }
     }
     fn mouse_button_up_event(&mut self, btn: MouseButton, x: f32, y: f32) {
+        if self.captured {
+            return;
+        }
         self.mouse = vec2(x, y) / scale();
         if let Drag::Pending(start) = self.drag {
             if btn == MouseButton::Left
@@ -426,8 +500,10 @@ impl EventHandler for App {
         } else {
             y
         };
-        if self.hud.hit(self.mouse) == Action::Size {
-            self.radius = (self.radius + ticks * 0.25).clamp(MIN_SIZE, MAX_SIZE);
+        if let Action::Change(kind) = self.hud.hit(self.mouse) {
+            kind.step(&mut self.sphere, ticks);
+        } else if self.camera.first_person() {
+            Param::Size.step(&mut self.sphere, ticks);
         } else {
             self.camera.zoom(ticks.clamp(-6., 6.));
         }
@@ -436,7 +512,9 @@ impl EventHandler for App {
         use KeyCode::*;
         self.shift = mods.shift || matches!(key, LeftShift | RightShift);
         if key == Escape {
-            if self.browsing.is_some() {
+            if self.captured {
+                self.capture(false);
+            } else if self.browsing.is_some() {
                 self.action(Action::Browse);
             } else if self.help {
                 self.action(Action::Help);
@@ -453,7 +531,7 @@ impl EventHandler for App {
         if self.help {
             return;
         }
-        if key == S && !repeat {
+        if key == Tab && !mods.alt && !mods.logo && !repeat {
             self.action(Action::Browse);
             return;
         }
@@ -475,18 +553,36 @@ impl EventHandler for App {
             }
             return;
         }
+        if let Some(i) = Self::move_key(key) {
+            if repeat || mods.alt || mods.logo || mods.ctrl {
+                return;
+            }
+            if !self.camera.first_person() {
+                self.switch_view();
+            }
+            if !self.captured {
+                self.capture(true);
+            }
+            self.movement[i] = true;
+            return;
+        }
         match key {
             Left => self.arrow[0] = true,
             Right => self.arrow[1] = true,
             Up => self.arrow[2] = true,
             Down => self.arrow[3] = true,
-            LeftBracket => self.action(Action::Smaller),
-            RightBracket => self.action(Action::Bigger),
-            Equal | KpAdd => self.camera.zoom(1.),
-            Minus | KpSubtract => self.camera.zoom(-1.),
+            LeftBracket => Param::Size.step(&mut self.sphere, -1.),
+            RightBracket => Param::Size.step(&mut self.sphere, 1.),
+            J => Param::Velocity.step(&mut self.sphere, -1.),
+            K => Param::Velocity.step(&mut self.sphere, 1.),
+            N => Param::Weight.step(&mut self.sphere, -1.),
+            M => Param::Weight.step(&mut self.sphere, 1.),
+            Equal | KpAdd if !self.camera.first_person() => self.camera.zoom(1.),
+            Minus | KpSubtract if !self.camera.first_person() => self.camera.zoom(-1.),
             _ if repeat => {}
             PageUp => self.action(Action::Choose(self.game.scene.offset(-1))),
             PageDown => self.action(Action::Choose(self.game.scene.offset(1))),
+            V => self.switch_view(),
             Space => self.action(Action::Pause),
             Period => self.action(Action::Step),
             T => self.action(Action::Speed),
@@ -498,6 +594,9 @@ impl EventHandler for App {
     }
     fn key_up_event(&mut self, key: KeyCode, mods: KeyMods) {
         self.shift = mods.shift && !matches!(key, KeyCode::LeftShift | KeyCode::RightShift);
+        if let Some(i) = Self::move_key(key) {
+            self.movement[i] = false;
+        }
         for (i, k) in [KeyCode::Left, KeyCode::Right, KeyCode::Up, KeyCode::Down]
             .iter()
             .enumerate()
@@ -507,7 +606,11 @@ impl EventHandler for App {
             }
         }
     }
+    fn quit_requested_event(&mut self) {
+        self.capture(false);
+    }
     fn window_minimized_event(&mut self) {
+        self.capture(false);
         self.drag = Drag::Idle;
         self.arrow = [false; 4];
         self.shift = false;
