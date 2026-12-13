@@ -1,6 +1,6 @@
 //! Dense lattice for the anchored structure. A cell is one visible masonry unit;
 //! it is *not* a rigid body. The physics engine sees a union of disjoint boxes.
-use macroquad::math::{ivec3, vec3, IVec3, Vec3};
+use glam::{ivec3, vec3, IVec3, Vec3};
 use std::collections::VecDeque;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

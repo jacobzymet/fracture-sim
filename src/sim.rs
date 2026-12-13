@@ -1,0 +1,446 @@
+//! Fixed-step game dynamics. Rapier handles arbitrary orientations, contact,
+//! friction, piles, sleeping and continuous collision detection on spheres.
+//! Only the anchored lattice participates in the bond rule in grid.rs.
+use crate::grid::{noise, BlockBox, Grid, Scene};
+use glam::{vec3, Quat, Vec3};
+use rapier3d::prelude::*;
+
+pub const DT: f32 = 1. / 90.;
+pub const MIN_SIZE: f32 = 0.65;
+pub const MAX_SIZE: f32 = 5.5;
+pub const DEFAULT_SIZE: f32 = 2.6;
+const MAX_BALLS: usize = 14;
+const MAX_RUBBLE: usize = 1800;
+
+fn na_vec(v: Vec3) -> Vector<f32> {
+    Vector::new(v.x, v.y, v.z)
+}
+
+fn game_vec(v: &Vector<f32>) -> Vec3 {
+    vec3(v.x, v.y, v.z)
+}
+
+struct Ball {
+    handle: RigidBodyHandle,
+    radius: f32,
+    age: u32,
+    spent: bool,
+}
+
+struct Rubble {
+    handle: RigidBodyHandle,
+    group: BlockBox,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Stats {
+    pub total: usize,
+    pub broken: usize,
+    pub unsupported: usize,
+    pub retired: usize,
+    pub launches: usize,
+    pub active: usize,
+    pub bodies: usize,
+    pub ticks: u64,
+}
+
+pub struct Sandbox {
+    pub scene: Scene,
+    pub grid: Grid,
+    pub stats: Stats,
+    pipeline: PhysicsPipeline,
+    integration: IntegrationParameters,
+    islands: IslandManager,
+    broad: DefaultBroadPhase,
+    narrow: NarrowPhase,
+    bodies: RigidBodySet,
+    colliders: ColliderSet,
+    impulses: ImpulseJointSet,
+    joints: MultibodyJointSet,
+    ccd: CCDSolver,
+    anchored: Option<ColliderHandle>,
+    balls: Vec<Ball>,
+    rubble: Vec<Rubble>,
+}
+
+impl Sandbox {
+    pub fn new(scene: Scene) -> Self {
+        let grid = scene.build();
+        let stats = Stats {
+            total: grid.count(),
+            ..Stats::default()
+        };
+        let mut sim = Self {
+            scene,
+            grid,
+            stats,
+            pipeline: PhysicsPipeline::new(),
+            integration: IntegrationParameters {
+                dt: DT,
+                max_ccd_substeps: 2,
+                ..Default::default()
+            },
+            islands: IslandManager::new(),
+            broad: DefaultBroadPhase::new(),
+            narrow: NarrowPhase::new(),
+            bodies: RigidBodySet::new(),
+            colliders: ColliderSet::new(),
+            impulses: ImpulseJointSet::new(),
+            joints: MultibodyJointSet::new(),
+            ccd: CCDSolver::new(),
+            anchored: None,
+            balls: Vec::new(),
+            rubble: Vec::new(),
+        };
+        sim.colliders.insert(
+            ColliderBuilder::halfspace(Vector::y_axis())
+                .friction(0.92)
+                .restitution(0.08),
+        );
+        sim.rebuild_anchored();
+        sim
+    }
+
+    fn rebuild_anchored(&mut self) {
+        if let Some(old) = self.anchored.take() {
+            self.colliders
+                .remove(old, &mut self.islands, &mut self.bodies, true);
+        }
+        let shapes: Vec<_> = self
+            .grid
+            .anchored_boxes()
+            .into_iter()
+            .map(|b| {
+                let c = b.center(self.grid.origin);
+                let h = b.size.as_vec3() * 0.5;
+                (
+                    Isometry::translation(c.x, c.y, c.z),
+                    SharedShape::cuboid(h.x, h.y, h.z),
+                )
+            })
+            .collect();
+        if !shapes.is_empty() {
+            self.anchored = Some(
+                self.colliders
+                    .insert(ColliderBuilder::compound(shapes).friction(0.85)),
+            );
+        }
+    }
+
+    fn remove_body(&mut self, h: RigidBodyHandle) {
+        self.bodies.remove(
+            h,
+            &mut self.islands,
+            &mut self.colliders,
+            &mut self.impulses,
+            &mut self.joints,
+            true,
+        );
+    }
+
+    pub fn launch(&mut self, origin: Vec3, direction: Vec3, radius: f32) {
+        let Some(dir) = direction.try_normalize() else {
+            return;
+        };
+        if !origin.is_finite() || !radius.is_finite() {
+            return;
+        }
+        let radius = radius.clamp(MIN_SIZE, MAX_SIZE);
+        if self.balls.len() >= MAX_BALLS {
+            let oldest = self.balls.remove(0);
+            self.remove_body(oldest.handle);
+        }
+        let mut pos = origin;
+        pos.y = pos.y.max(radius + 0.02);
+        let handle = self.bodies.insert(
+            RigidBodyBuilder::dynamic()
+                .translation(na_vec(pos))
+                .linvel(na_vec(dir * 125.))
+                .angular_damping(1.0)
+                .ccd_enabled(true),
+        );
+        self.colliders.insert_with_parent(
+            ColliderBuilder::ball(radius)
+                .density(2.4)
+                .friction(0.65)
+                .restitution(0.25),
+            handle,
+            &mut self.bodies,
+        );
+        self.balls.push(Ball {
+            handle,
+            radius,
+            age: 0,
+            spent: false,
+        });
+        self.stats.launches += 1;
+        self.refresh_counts();
+    }
+
+    fn release(&mut self, block: BlockBox, contact: Vec3, impulse: Vec3, immediate: bool) {
+        let center = block.center(self.grid.origin);
+        let seed = (self.stats.broken as u32).wrapping_add(self.rubble.len() as u32);
+        let random = vec3(noise(seed + 91), noise(seed + 315), noise(seed + 107)) * 2. - 1.;
+        let mass_scale = (block.count() as f32).cbrt();
+        let (linear, angular) = if immediate {
+            let spread = (center - contact).normalize_or_zero();
+            (
+                (impulse + spread * 12. + random * 4. + Vec3::Y * 2.) / mass_scale.sqrt(),
+                random * (7. / mass_scale),
+            )
+        } else {
+            // Unsupported pieces start almost at rest; gravity drives the failure.
+            (random * 0.32, random * (0.38 / mass_scale))
+        };
+        let h = self.bodies.insert(
+            RigidBodyBuilder::dynamic()
+                .translation(na_vec(center))
+                .linvel(na_vec(linear))
+                .angvel(na_vec(angular))
+                .linear_damping(0.12)
+                .angular_damping(0.65),
+        );
+        let e = block.size.as_vec3() * 0.5 - Vec3::splat(0.018);
+        self.colliders.insert_with_parent(
+            ColliderBuilder::cuboid(e.x, e.y, e.z)
+                .friction(0.8)
+                .restitution(0.06),
+            h,
+            &mut self.bodies,
+        );
+        self.rubble.push(Rubble {
+            handle: h,
+            group: block,
+        });
+    }
+
+    fn break_at(&mut self, center: Vec3, radius: f32, impulse: Vec3) -> bool {
+        let cut = self.grid.fracture(center, radius);
+        if cut.hit.is_empty() {
+            return false;
+        }
+        self.rebuild_anchored();
+        for b in cut.hit {
+            self.stats.broken += b.count();
+            self.release(b, center, impulse, true);
+        }
+        for b in cut.dropped {
+            self.stats.unsupported += b.count();
+            self.release(b, center, Vec3::ZERO, false);
+        }
+        // Prefer retiring already-sleeping debris over taking moving chunks
+        // out of a collapse. Never retire any of the anchored structure.
+        if self.rubble.len() > MAX_RUBBLE {
+            let excess = self.rubble.len() - MAX_RUBBLE;
+            self.rubble
+                .sort_by_key(|r| !self.bodies[r.handle].is_sleeping());
+            let expired: Vec<_> = self.rubble.drain(..excess).collect();
+            for r in expired {
+                self.stats.retired += r.group.count();
+                self.remove_body(r.handle);
+            }
+        }
+        true
+    }
+
+    fn impacts(&mut self) {
+        for i in 0..self.balls.len() {
+            let ball = &self.balls[i];
+            if ball.spent {
+                continue;
+            }
+            let handle = ball.handle;
+            let r = ball.radius;
+            let body = &self.bodies[handle];
+            let p = game_vec(body.translation());
+            let velocity = game_vec(body.linvel());
+            if velocity.length_squared() < 30_f32.powi(2) {
+                self.balls[i].spent = true;
+                continue;
+            }
+            if let Some(hit) = self.grid.contact(p, p + velocity * DT, r) {
+                let center = hit + velocity.normalize_or_zero() * r;
+                let broken = self.break_at(center, (1.45 * r + 0.85).min(8.8), velocity * 0.155);
+                if broken {
+                    let body = &mut self.bodies[handle];
+                    body.set_linvel(na_vec(velocity * 0.29), true);
+                    body.set_linear_damping(0.38);
+                    self.balls[i].spent = true;
+                }
+            }
+        }
+    }
+
+    pub fn advance(&mut self) {
+        self.stats.ticks += 1;
+        if self.balls.is_empty() && self.stats.active == 0 {
+            return;
+        }
+        self.impacts();
+        self.pipeline.step(
+            &Vector::new(0., -32., 0.),
+            &self.integration,
+            &mut self.islands,
+            &mut self.broad,
+            &mut self.narrow,
+            &mut self.bodies,
+            &mut self.colliders,
+            &mut self.impulses,
+            &mut self.joints,
+            &mut self.ccd,
+            None,
+            &(),
+            &(),
+        );
+        for i in (0..self.balls.len()).rev() {
+            let ball = &mut self.balls[i];
+            ball.age += 1;
+            if ball.age > 90 * 14
+                || self.bodies[ball.handle].translation().norm_squared() > 450. * 450.
+            {
+                let dropped = self.balls.remove(i);
+                self.remove_body(dropped.handle);
+            }
+        }
+        self.refresh_counts();
+    }
+
+    fn refresh_counts(&mut self) {
+        self.stats.bodies = self.bodies.len();
+        self.stats.active = self.bodies.iter().filter(|(_, b)| !b.is_sleeping()).count();
+    }
+
+    pub fn for_rubble(&self, mut f: impl FnMut(BlockBox, Vec3, Quat)) {
+        for part in &self.rubble {
+            let body = &self.bodies[part.handle];
+            let q = body.rotation().quaternion();
+            f(
+                part.group,
+                game_vec(body.translation()),
+                Quat::from_xyzw(q.i, q.j, q.k, q.w),
+            );
+        }
+    }
+
+    pub fn for_balls(&self, mut f: impl FnMut(Vec3, f32)) {
+        for ball in &self.balls {
+            f(
+                game_vec(self.bodies[ball.handle].translation()),
+                ball.radius,
+            );
+        }
+    }
+
+    pub fn validate(&self) {
+        let detached: usize = self.rubble.iter().map(|r| r.group.count()).sum();
+        assert_eq!(
+            self.grid.count() + detached + self.stats.retired,
+            self.stats.total
+        );
+        assert_eq!(
+            self.stats.broken + self.stats.unsupported,
+            detached + self.stats.retired
+        );
+        assert_eq!(self.rubble.len() + self.balls.len(), self.bodies.len());
+        for (_, body) in self.bodies.iter() {
+            assert!(body.translation().iter().all(|f| f.is_finite()));
+            assert!(body.rotation().coords.iter().all(|f| f.is_finite()));
+            assert!(body.linvel().iter().all(|f| f.is_finite()));
+            assert!(body.translation().y >= -0.5);
+        }
+    }
+
+    pub fn example_launch(&mut self) {
+        // Reproducible shot through a solid part of each synthetic preset.
+        let d = self.grid.dim.as_vec3();
+        let p = match self.scene {
+            Scene::Wall => vec3(0., 15., 0.),
+            Scene::Span => vec3(-10.5, 13., 4.),
+            Scene::Atrium | Scene::District => vec3(-6.5, 6., d.z * 0.5 - 3.),
+        };
+        let start = p + vec3(8., 3., 40.);
+        self.launch(start, p - start, DEFAULT_SIZE);
+    }
+}
+
+pub fn smoke() {
+    for scene in Scene::ALL {
+        let mut sim = Sandbox::new(scene);
+        let before = std::time::Instant::now();
+        sim.example_launch();
+        for _ in 0..135 {
+            sim.advance();
+        }
+        sim.validate();
+        let s = sim.stats;
+        assert!(s.broken > 0, "{scene:?}: no impact");
+        if scene == Scene::Atrium {
+            assert!(s.unsupported > 0, "expected a local collapse");
+        }
+        println!(
+            "{}: {} blocks, {} fractured, {} unsupported, {} bodies ({} awake); {} ticks in {:.1} ms",
+            scene.name(), s.total, s.broken, s.unsupported, s.bodies, s.active, s.ticks,
+            before.elapsed().as_secs_f64() * 1000.
+        );
+    }
+    println!("smoke: ok");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hit_separates_blocks_then_falls() {
+        let mut game = Sandbox::new(Scene::Atrium);
+        game.example_launch();
+        for _ in 0..42 {
+            game.advance();
+        }
+        assert!(game.stats.broken > 0);
+        assert!(game.stats.unsupported > 0);
+        let mut upper: f32 = 0.;
+        game.for_rubble(|_, pos, _| upper = upper.max(pos.y));
+        for _ in 0..175 {
+            game.advance();
+        }
+        game.validate();
+        let mut lower: f32 = 0.;
+        game.for_rubble(|_, pos, _| lower = lower.max(pos.y));
+        assert!(lower < upper);
+    }
+
+    #[test]
+    fn size_changes_the_fracture_and_a_miss_is_harmless() {
+        let shot = |radius, x| {
+            let mut game = Sandbox::new(Scene::Wall);
+            game.launch(vec3(x, 15., 24.), -Vec3::Z, radius);
+            for _ in 0..35 {
+                game.advance();
+            }
+            game.validate();
+            game.stats.broken
+        };
+        assert_eq!(shot(MAX_SIZE, 70.), 0);
+        let small = shot(MIN_SIZE, 0.);
+        let large = shot(MAX_SIZE, 0.);
+        assert!(small > 0 && large > small * 5);
+    }
+
+    #[test]
+    fn invalid_input_and_expired_spheres_do_not_leave_bodies() {
+        let mut game = Sandbox::new(Scene::Wall);
+        game.launch(Vec3::NAN, Vec3::X, DEFAULT_SIZE);
+        game.launch(Vec3::ZERO, Vec3::ZERO, DEFAULT_SIZE);
+        assert_eq!(game.stats.launches, 0);
+        for n in 0..MAX_BALLS + 2 {
+            game.launch(vec3(80. + 3. * n as f32, 40., 0.), Vec3::X, MIN_SIZE);
+        }
+        assert_eq!(game.stats.bodies, MAX_BALLS);
+        for _ in 0..(90 * 15) {
+            game.advance();
+        }
+        assert_eq!(game.stats.bodies, 0);
+        game.validate();
+    }
+}

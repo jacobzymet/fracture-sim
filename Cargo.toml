@@ -6,7 +6,10 @@ publish = false
 description = "A desktop sandbox for experimenting with block fracture and collapse"
 
 [dependencies]
-macroquad = { version = "=0.4.14", default-features = false }
+glam = "0.27"
+miniquad = "=0.4.8"
+fontdue = "0.9"
+png = "0.17"
 rapier3d = { version = "0.26", default-features = false, features = ["dim3", "f32"] }
 
 [profile.release]
