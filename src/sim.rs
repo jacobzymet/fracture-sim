@@ -1,8 +1,10 @@
 //! Fixed-step game dynamics. Rapier handles arbitrary orientations, contact,
 //! friction, piles, sleeping and continuous collision detection on spheres.
 //! Only the anchored lattice participates in the bond rule in grid.rs.
+mod burst;
 mod carried;
 use crate::grid::{noise, BlockBox, Grid, Scene};
+pub use burst::Burst;
 use glam::{vec3, Quat, Vec3};
 use rapier3d::prelude::*;
 
@@ -62,6 +64,7 @@ struct Ball {
     weight: f32,
     age: u32,
     spent: bool,
+    burst: Burst,
 }
 
 struct Rubble {
@@ -135,6 +138,7 @@ pub struct Sandbox {
     balls: Vec<Ball>,
     rubble: Vec<Rubble>,
     carried: Vec<carried::Carried>,
+    pops: Vec<burst::Pop>,
 }
 
 impl Sandbox {
@@ -183,6 +187,7 @@ impl Sandbox {
             balls: Vec::new(),
             rubble: Vec::new(),
             carried: Vec::new(),
+            pops: Vec::new(),
         };
         sim.colliders.insert(
             ColliderBuilder::halfspace(Vector::y_axis())
@@ -255,6 +260,16 @@ impl Sandbox {
     }
 
     pub fn from_view(&mut self, eye: Vec3, direction: Vec3, settings: Sphere) {
+        self.from_view_with_burst(eye, direction, settings, Burst::Off);
+    }
+
+    pub fn from_view_with_burst(
+        &mut self,
+        eye: Vec3,
+        direction: Vec3,
+        settings: Sphere,
+        burst: Burst,
+    ) {
         let (Some(dir), Some(settings)) = (direction.try_normalize(), settings.checked()) else {
             return;
         };
@@ -265,16 +280,21 @@ impl Sandbox {
         // through a wall even when the camera is close to a surface.
         let start = eye + dir * (settings.radius + 0.8);
         let pos = self.contact(eye, start, settings.radius).unwrap_or(start);
-        self.launch_sphere(pos, dir, settings);
+        self.spawn(pos, dir, settings, burst);
     }
 
     pub fn launch_sphere(&mut self, origin: Vec3, direction: Vec3, settings: Sphere) {
+        self.spawn(origin, direction, settings, Burst::Off);
+    }
+
+    fn spawn(&mut self, origin: Vec3, direction: Vec3, settings: Sphere, burst: Burst) {
         let (Some(dir), Some(settings)) = (direction.try_normalize(), settings.checked()) else {
             return;
         };
         if !origin.is_finite() {
             return;
         }
+        self.trim_effects();
         let radius = settings.radius;
         if self.balls.len() >= MAX_BALLS {
             let oldest = self.balls.remove(0);
@@ -303,6 +323,7 @@ impl Sandbox {
             weight: settings.weight,
             age: 0,
             spent: false,
+            burst,
         });
         self.stats.launches += 1;
         self.refresh_counts();
@@ -502,6 +523,7 @@ impl Sandbox {
     }
 
     fn impacts(&mut self) {
+        let mut popped = Vec::new();
         for i in 0..self.balls.len() {
             let ball = &self.balls[i];
             if ball.spent {
@@ -512,7 +534,19 @@ impl Sandbox {
             let body = &self.bodies[handle];
             let p = game_vec(body.translation());
             let velocity = game_vec(body.linvel());
-            if velocity.length_squared() < 30_f32.powi(2) {
+            let burst = ball.burst;
+            if burst != Burst::Off
+                && (p.y + velocity.y * DT <= r
+                    || self
+                        .narrow
+                        .contact_pairs_with(body.colliders()[0])
+                        .any(|pair| pair.has_any_active_contact))
+            {
+                self.pop(p, burst);
+                popped.push(i);
+                continue;
+            }
+            if burst == Burst::Off && velocity.length_squared() < 30_f32.powi(2) {
                 self.balls[i].spent = true;
                 continue;
             }
@@ -527,8 +561,13 @@ impl Sandbox {
                     (1. + (speed - 1.) * 0.37 + (weight.sqrt() - 1.) * 0.48).clamp(0.45, 1.8);
                 let radius = ((1.45 * r + 0.85) * response).clamp(1., 12.);
                 let impulse = direction * (18. * response);
-                let broken = self.break_at(center, radius, impulse);
-                if broken {
+                // One bounded tile edit. The style never adds force to the
+                // game collision or starts another chain of edits.
+                let broken = self.break_at(center, radius + burst.stamp(), impulse);
+                if burst != Burst::Off {
+                    self.pop(hit, burst);
+                    popped.push(i);
+                } else if broken {
                     let body = &mut self.bodies[handle];
                     body.set_translation(na_vec(hit), true);
                     body.set_linvel(na_vec(direction * (34. * response)), true);
@@ -536,6 +575,10 @@ impl Sandbox {
                     self.balls[i].spent = true;
                 }
             }
+        }
+        for i in popped.into_iter().rev() {
+            let ball = self.balls.remove(i);
+            self.remove_body(ball.handle);
         }
     }
 
@@ -598,10 +641,14 @@ impl Sandbox {
     }
 
     pub fn for_balls(&self, mut f: impl FnMut(Vec3, f32)) {
+        self.for_spheres(|p, r, _| f(p, r));
+    }
+    pub fn for_spheres(&self, mut f: impl FnMut(Vec3, f32, Burst)) {
         for ball in &self.balls {
             f(
                 game_vec(self.bodies[ball.handle].translation()),
                 ball.radius,
+                ball.burst,
             );
         }
     }
@@ -633,6 +680,9 @@ impl Sandbox {
     }
 
     pub fn example_launch(&mut self) {
+        self.example_with_burst(Burst::Off);
+    }
+    pub fn example_with_burst(&mut self, mode: Burst) {
         // Reproducible shot through a solid part of each synthetic preset.
         let d = self.dimensions();
         let p = match self.scene {
@@ -649,7 +699,7 @@ impl Sandbox {
             Scene::Atrium | Scene::District => vec3(-6.5, 6., d.z * 0.5 - 3.),
         };
         let start = p + vec3(8., 3., 40.);
-        self.launch(start, p - start, DEFAULT_SIZE);
+        self.spawn(start, p - start, Sphere::default(), mode);
     }
 }
 

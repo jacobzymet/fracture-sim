@@ -305,13 +305,13 @@ pub fn moving_instances(sim: &Sandbox, pieces: &mut Vec<Instance>, balls: &mut V
         pieces.push(fragment(sim, block, center, rotation));
     });
     balls.clear();
-    sim.for_balls(|center, radius| {
+    sim.for_spheres(|center, radius, mode| {
         balls.push(Instance::new(
             center,
             Vec3::splat(radius * 2.),
             Quat::IDENTITY,
             4.,
-            1.,
+            1. + mode as usize as f32,
         ))
     });
 }
@@ -438,6 +438,34 @@ impl Renderer {
         });
         sim.for_carried(stats, partial, |b, p, q| {
             self.chunks.instances.push(fragment(sim, b, p, q))
+        });
+        // Warm tile flecks are a short, deterministic material accent.
+        // The same tick drives the effect in live play and when rewinding.
+        sim.for_pops(stats.ticks, partial, |center, style, t| {
+            let tier = style as u32;
+            let count = 18 + tier * 12;
+            for i in 0..count {
+                let seed = i * 257 + tier * 37;
+                let ray = vec3(
+                    noise(seed) - 0.5,
+                    noise(seed + 1) - 0.36,
+                    noise(seed + 2) - 0.5,
+                )
+                .normalize_or_zero();
+                let spread = (1.5 + (2. * t - t * t) * (5. + tier as f32 * 3.5))
+                    * (0.6 + 0.7 * noise(seed + 3));
+                let pos = center + ray * spread - Vec3::Y * (2.5 * t * t);
+                let size = (0.18 + noise(seed + 4) * 0.24) * (1. - t * t);
+                if pos.y > 0. && size > 0.01 {
+                    self.chunks.instances.push(Instance::new(
+                        pos,
+                        vec3(size, size, size * 1.75),
+                        Quat::from_rotation_arc(Vec3::Z, ray),
+                        6.,
+                        1. - t,
+                    ));
+                }
+            }
         });
         self.chunks.upload(ctx);
         self.balls.upload(ctx);

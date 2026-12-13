@@ -4,7 +4,7 @@ use glam::{vec2, Vec2};
 use miniquad::{Context, RenderPass};
 use physics_destruction_sim::{
     grid::Scene,
-    sim::{Detail, Sphere, Stats},
+    sim::{Burst, Detail, Sphere, Stats},
 };
 pub use transport::{scrub_fraction, Transport};
 
@@ -89,6 +89,7 @@ pub enum Action {
     Step,
     Speed,
     Change(Param),
+    Effect(Burst),
     Camera,
     Help,
     Frame,
@@ -104,6 +105,7 @@ pub struct Status {
     pub selection: Detail,
     pub paused: bool,
     pub sphere: Sphere,
+    pub burst: Burst,
     pub first_person: bool,
     pub captured: bool,
     pub speed: usize,
@@ -178,6 +180,43 @@ pub fn navigate(focus: Scene, dx: isize, dy: isize) -> Scene {
     let col = (i / 4 + dx).rem_euclid(3);
     let row = (i % 4 + dy).rem_euclid(4);
     Scene::ALL[(col * 4 + row) as usize]
+}
+
+#[derive(Clone, Copy)]
+struct Console {
+    stats: f32,
+    rail: f32,
+    gap: f32,
+    compact: bool,
+}
+impl Console {
+    fn new(w: f32) -> Self {
+        let compact = w < 965.;
+        let stats = w - if compact {
+            266.
+        } else if w < 1100. {
+            421.
+        } else {
+            482.
+        };
+        let gap = if w < 925. { 18. } else { 30. };
+        let rail = ((stats - 192. - 2. * gap) / 3.).min(183.);
+        Self {
+            stats,
+            rail,
+            gap,
+            compact,
+        }
+    }
+    fn choice(self, kind: Burst, top: f32) -> Rect {
+        let x = self.stats - 152.;
+        let n = kind as usize as f32;
+        if kind == Burst::Off {
+            [x, top + 31., 38., 28.]
+        } else {
+            [x + 10. + 28. * n, top + 31., 28., 28.]
+        }
+    }
 }
 
 pub struct Hud {
@@ -433,14 +472,15 @@ impl Hud {
         self.paint.rect(0., y, w, FOOT, BAR);
         let c = y + 34.;
         let st = s.stats;
-        let layout = if w < 900. {
+        let console = Console::new(w);
+        let layout = if w < 1100. {
             [92., 89., 103., 81., 56.]
         } else {
             [102., 100., 119., 98., 63.]
         };
-        let mut x = w - layout.iter().sum::<f32>();
-        let gap = if w < 925. { 18. } else { 30. };
-        let rail = ((x - 58. - 2. * gap) / 3.).min(183.);
+        let mut x = console.stats;
+        let gap = console.gap;
+        let rail = console.rail;
         for (i, kind) in Param::ALL.into_iter().enumerate() {
             let start = 20. + i as f32 * (rail + gap);
             let center = y + 46.;
@@ -476,7 +516,41 @@ impl Hud {
             );
         }
         let end = 20. + 3. * rail + 2. * gap;
-        if x - end > 230. && s.notice.is_none() {
+        let picker = x - 152.;
+        self.paint.text("Burst", picker, y + 19., 13., true, PAPER);
+        self.paint
+            .pill([picker + 104., y + 10., 18., 19.], 3., LINE);
+        self.paint
+            .centered("B", picker + 113., y + 19., 11., true, PAPER);
+        self.paint.pill([picker, y + 31., 122., 28.], 4., HOVER);
+        for kind in Burst::ALL {
+            let r = console.choice(kind, y);
+            self.hits.push((Action::Effect(kind), r));
+            let selected = s.burst == kind;
+            let on = selected && kind != Burst::Off;
+            if selected || contains(r, p) {
+                self.paint.pill(
+                    [r[0] + 1., r[1] + 1., r[2] - 2., r[3] - 2.],
+                    4.,
+                    if on { ACCENT } else { LINE },
+                );
+            }
+            self.paint.centered(
+                kind.label(),
+                r[0] + r[2] * 0.5,
+                y + 44.5,
+                13.,
+                true,
+                if on {
+                    BAR
+                } else if selected || contains(r, p) {
+                    PAPER
+                } else {
+                    QUIET
+                },
+            );
+        }
+        if picker - end > 230. && s.notice.is_none() {
             let hint = if s.captured {
                 "W / S follow view   ·   Q / E lift"
             } else if s.first_person {
@@ -485,10 +559,10 @@ impl Hud {
                 "Click to launch   ·   Drag to orbit"
             };
             self.paint
-                .centered(hint, (end + x - 18.) * 0.5, c - 1., 12., false, QUIET);
+                .centered(hint, (end + picker) * 0.5, c - 1., 12., false, QUIET);
         }
         self.paint.rect(x - 17., c - 13., 1., 26., LINE);
-        for ((label, value), width) in [
+        let numbers = [
             ("Blocks", thousands(st.total)),
             ("Fractured", thousands(st.broken)),
             ("Unsupported", thousands(st.unsupported)),
@@ -501,10 +575,28 @@ impl Hud {
                     s.fps.to_string()
                 },
             ),
-        ]
-        .into_iter()
-        .zip(layout)
-        {
+        ];
+        if console.compact {
+            // Keep every counter at small sizes without squeezing the sliders.
+            for (i, (label, value)) in numbers.iter().enumerate() {
+                let (left, right, cy) = if i < 3 {
+                    (x, x + 151., y + 15. + i as f32 * 19.)
+                } else {
+                    (x + 166., w - 13., y + 23. + (i - 3) as f32 * 21.)
+                };
+                self.paint.text(label, left, cy, 12., false, QUIET);
+                self.paint.text(
+                    value,
+                    right - self.paint.width(value, 12., true),
+                    cy,
+                    12.,
+                    true,
+                    PAPER,
+                );
+            }
+            return;
+        }
+        for ((label, value), width) in numbers.into_iter().zip(layout) {
             self.paint.text(label, x, c - 11., 12., false, QUIET);
             self.paint.text(&value, x, c + 10., 16., true, PAPER);
             x += width;
@@ -714,6 +806,20 @@ impl Hud {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn all_four_impact_options_clear_the_sliders_and_counters() {
+        for width in 780..=2880 {
+            let layout = Console::new(width as f32);
+            assert!(layout.rail >= 90.);
+            let mut edge = 20. + layout.rail * 3. + layout.gap * 2.;
+            for mode in Burst::ALL {
+                let r = layout.choice(mode, 0.);
+                assert!(r[0] >= edge - 0.01 && r[2] >= 28.);
+                edge = r[0] + r[2];
+            }
+            assert!(layout.stats - edge >= 26.);
+        }
+    }
     #[test]
     fn sphere_controls_reach_endpoints_and_do_not_change_each_other() {
         let mut sphere = Sphere::default();

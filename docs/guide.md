@@ -33,7 +33,8 @@ Open **Scenes** or press `Tab`. Each preview is a real view of that scene. Use t
 | Adjust size | Drag Size, press `[` / `]`, or scroll in first person |
 | Adjust launch speed | Drag Speed or use `J` / `K` |
 | Adjust sphere weight | Drag Weight or use `N` / `M` |
-| Restore a single slider / all three | Right-click its track / press `Backspace` |
+| Burst: Off, 1, 2, 3 | Press `B` in the live view, or click a level in the lower bar |
+| Restore one slider / all sphere settings | Right-click its track / press `Backspace` (also sets Burst to Off) |
 | Pause / resume | `Space` |
 | Pause and advance one physics tick | `.` |
 | Cycle 1×, 0.5×, 0.25×, 0.1× | `T` |
@@ -48,6 +49,8 @@ Open **Scenes** or press `Tab`. Each preview is a real view of that scene. Use t
 | Open controls | `?` or `F1` · `Esc` to close |
 
 Movement keys enter first person automatically. Look up and hold `W` to climb, or look down and hold `W` to descend. Hold `Shift` to fly 3.25 times as fast. Release the movement keys to hover. You can fly over a building or through a large enough opening, but not through intact blocks or below ground.
+
+**Burst** changes what happens on the next launch. Off keeps the solid sphere. Levels 1–3 make it pop on contact, leaving a brief spray of amber flecks. Higher levels change more nearby tiles on contact with a block. These are stylized game effects, not an explosion model. The selection never changes spheres already in flight. In the scene picker, the same B key switches block detail instead.
 
 Speed and Weight are independent game multipliers for the **next** sphere. Click, drag or scroll on any slider. `T` changes the flow of time, not the speed of a new launch. You can move the camera while paused. A launch while paused waits for the next step or resume. Opening either the controls guide or scene picker temporarily stops the simulation. Switching scenes starts a fresh sandbox, keeping your sphere settings, time scale and pause setting.
 
@@ -96,6 +99,7 @@ cargo run --release --locked -- --smoke
 cargo run --release --locked --example profile
 cargo run --release --locked -- --scene skyline --first-person
 cargo run --release --locked -- --scene tower --detail standard
+cargo run --release --locked -- --scene wall --burst 3 --demo --ticks 19
 cargo run --release --locked -- --scene balance --demo --ticks 143 --window 1280x800 --screenshot preview.png
 ```
 
@@ -103,6 +107,6 @@ The smoke run needs no display. It launches one sphere in each preset at both de
 
 After changing scene layouts, build the release application and run `cargo run --release --locked --example gallery` on a desktop with graphics support to refresh the embedded preview sheet. Rebuild the app to include it. The scene browser never needs to load twelve simulations at runtime.
 
-The screenshot command uses the actual renderer, saves a PNG and exits. On a Mac VM that offers only a software OpenGL format it renders the same scene and interface into an offscreen framebuffer. This verifies the rendering path, not interactive window support. Use `--first-person` to start at street level with a free cursor, `--clean` to hide the interface, or omit `--demo` to capture the initial state. `--scene` accepts the names in the table or numbers `1` to `12`.
+The screenshot command uses the actual renderer, saves a PNG and exits. On a Mac VM that offers only a software OpenGL format it renders the same scene and interface into an offscreen framebuffer. This verifies the rendering path, not interactive window support. Use `--burst off|1|2|3` to preset the effect, `--first-person` to start at street level with a free cursor, `--clean` to hide the interface, or omit `--demo` to capture the initial state. `--scene` accepts the names in the table or numbers `1` to `12`.
 
 Built with Rust, [Rapier](https://rapier.rs/), [Miniquad](https://github.com/not-fl3/miniquad) and embedded [Open Sans subsets](../assets/FONT-LICENSE.txt).

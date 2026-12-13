@@ -11,7 +11,7 @@ use glam::{vec2, Vec2, Vec3};
 use miniquad::*;
 use physics_destruction_sim::{
     grid::Scene,
-    sim::{self, Detail, Sandbox, Sphere, DT},
+    sim::{self, Burst, Detail, Sandbox, Sphere, DT},
 };
 use render::Renderer;
 use replay::{Playback, Reel};
@@ -21,6 +21,7 @@ use ui::{Action, Hud, Param, Status, SPEEDS};
 struct Options {
     scene: Scene,
     detail: Detail,
+    burst: Burst,
     screenshot: Option<String>,
     demo: bool,
     first_person: bool,
@@ -35,6 +36,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Options>, Stri
     let mut opt = Options {
         scene: Scene::Atrium,
         detail: Detail::default(),
+        burst: Burst::Off,
         screenshot: None,
         demo: false,
         first_person: false,
@@ -66,6 +68,13 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Options>, Stri
                     _ => return Err("Choose --detail standard or --detail fine".into()),
                 };
             }
+            "--burst" => {
+                let mode = args.next().ok_or_else(missing)?;
+                opt.burst = Burst::ALL
+                    .into_iter()
+                    .find(|x| x.label().eq_ignore_ascii_case(&mode))
+                    .ok_or("Choose --burst off|1|2|3")?;
+            }
             "--demo" => opt.demo = true,
             "--first-person" => opt.first_person = true,
             "--clean" => opt.clean = true,
@@ -93,7 +102,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Options>, Stri
             }
             "--help" | "-h" => {
                 let ids = Scene::ALL.map(|s| s.id()).join("|");
-                println!("Physics Destruction Sim\n  --scene {ids}\n  --detail fine|standard (default fine)\n  --window 1280x800\n  --first-person (start in free view)\n  --clean (hide controls)\n  --demo [--ticks N] (start after an example impact)\n  --screenshot PATH.png (draw one frame, save and exit)\n  --offscreen (write a fixed-size framebuffer with --screenshot)\n  --smoke (exercise every preset without a display)");
+                println!("Physics Destruction Sim\n  --scene {ids}\n  --detail fine|standard (default fine)\n  --window 1280x800\n  --first-person (start in free view)\n  --clean (hide controls)\n  --burst off|1|2|3 (default off)\n  --demo [--ticks N] (start after an example impact)\n  --screenshot PATH.png (draw one frame, save and exit)\n  --offscreen (write a fixed-size framebuffer with --screenshot)\n  --smoke (exercise every preset without a display)");
                 return Ok(None);
             }
             _ if a.starts_with("-psn_") => {} // Some macOS launch services provide a process serial.
@@ -141,6 +150,7 @@ struct App {
     selection: Detail,
     hidden: bool,
     sphere: Sphere,
+    burst: Burst,
     captured: bool,
     movement: [bool; 6],
     drag: Drag,
@@ -172,7 +182,7 @@ impl App {
         let mut reel = Reel::default();
         if opt.demo {
             reel.begin(&game, None);
-            game.example_launch();
+            game.example_with_burst(opt.burst);
             for _ in 0..opt.ticks {
                 game.advance();
                 reel.record(&game, false);
@@ -210,6 +220,7 @@ impl App {
             selection: opt.detail,
             hidden: opt.clean,
             sphere: Sphere::default(),
+            burst: opt.burst,
             captured: false,
             movement: [false; 6],
             drag: Drag::Idle,
@@ -250,6 +261,7 @@ impl App {
             scene: self.game.scene,
             paused: self.watch.as_ref().map_or(self.paused, |w| w.paused),
             sphere: self.sphere,
+            burst: self.burst,
             captured: self.captured,
             first_person: self.camera.first_person(),
             speed: self.watch.as_ref().map_or(self.speed, |w| w.speed),
@@ -366,6 +378,7 @@ impl App {
         self.action(Action::Reset);
         self.action(Action::Frame);
         self.sphere = Sphere::default();
+        self.burst = Burst::Off;
         self.speed = 0;
         self.paused = false;
         self.hidden = false;
@@ -415,15 +428,21 @@ impl App {
                     self.scrub();
                     return;
                 }
-                Action::Choose(_) | Action::Detail(_) | Action::Change(_) | Action::Browse => {
-                    return
-                }
+                Action::Choose(_)
+                | Action::Detail(_)
+                | Action::Change(_)
+                | Action::Effect(_)
+                | Action::Browse => return,
                 _ => {}
             }
         }
         match action {
             Action::Replay => self.replay(),
             Action::Scrub | Action::Previous | Action::FirstBreak => {}
+            Action::Effect(mode) => {
+                self.burst = mode;
+                self.cue(mode.hint(), 1.6);
+            }
             Action::Camera => self.switch_view(),
             Action::Detail(d) => self.selection = d,
             Action::Browse => {
@@ -513,7 +532,8 @@ impl App {
         }
         let direction = self.camera.ray(p, extent());
         let eye = self.camera.eye();
-        self.game.from_view(eye, direction, self.sphere);
+        self.game
+            .from_view_with_burst(eye, direction, self.sphere, self.burst);
     }
 
     fn handle_drag(&mut self, delta: Vec2) {
@@ -828,6 +848,9 @@ impl EventHandler for App {
             PageUp => self.action(Action::Choose(self.game.scene.offset(-1))),
             PageDown => self.action(Action::Choose(self.game.scene.offset(1))),
             V => self.switch_view(),
+            B if !mods.ctrl && !mods.alt && !mods.logo => {
+                self.action(Action::Effect(self.burst.next()))
+            }
             Space => self.action(Action::Pause),
             Period => self.action(Action::Step),
             T => self.action(Action::Speed),
@@ -836,6 +859,7 @@ impl EventHandler for App {
             Comma => self.action(Action::Previous),
             Backspace => {
                 self.sphere = Sphere::default();
+                self.burst = Burst::Off;
                 self.cue("Sphere settings restored", 1.8);
             }
             F => self.action(Action::Frame),

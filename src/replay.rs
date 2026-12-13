@@ -109,8 +109,12 @@ impl Reel {
             return;
         }
         let changed = prev.stats.broken != game.stats.broken;
+        // In addition to cuts, keep the exact tick a sphere disappears.
+        // A floor pop changes no fixed tiles and may fall between samples.
+        let removed = game.stats.bodies < prev.stats.bodies;
         if !force
             && !changed
+            && !removed
             && elapsed != 1
             && game.stats.moving()
             && !elapsed.is_multiple_of(STRIDE)
@@ -246,6 +250,42 @@ mod tests {
     use super::*;
     use glam::vec2;
     use physics_destruction_sim::{grid::Scene, sim::Sphere};
+
+    #[test]
+    fn floor_pops_replay_at_the_original_tick_without_editing_the_grid() {
+        use physics_destruction_sim::sim::Burst;
+        let mut game = Sandbox::new(Scene::Wall);
+        let mut reel = Reel::default();
+        reel.begin(&game, None);
+        game.from_view_with_burst(
+            Vec3::new(80., 18., 0.),
+            -Vec3::Y,
+            Sphere::default(),
+            Burst::Two,
+        );
+        let mut event = None;
+        for _ in 0..80 {
+            game.advance();
+            reel.record(&game, false);
+            game.for_pops(game.stats.ticks, 0., |_, style, age| {
+                assert_eq!(style, Burst::Two);
+                if age == 0. {
+                    event = Some(game.stats.ticks);
+                }
+            });
+        }
+        let tick = event.unwrap();
+        assert!(tick > 1);
+        assert_eq!(reel.sample((tick - 1) as f32 * DT).frame.balls.len(), 1);
+        let frame = reel.sample(tick as f32 * DT).frame;
+        assert_eq!(frame.stats.ticks, tick);
+        assert_eq!(frame.stats.broken, 0);
+        assert!(frame.balls.is_empty());
+        assert!(reel.first_break().is_none());
+        let mut visible = false;
+        game.for_pops(frame.stats.ticks, 0., |_, _, _| visible = true);
+        assert!(visible);
+    }
 
     #[test]
     fn recording_preserves_live_state_and_shares_unchanged_walls() {

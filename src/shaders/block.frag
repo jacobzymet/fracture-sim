@@ -81,6 +81,9 @@ void main() {
         paint = max(paint, marks * stripe(edge - 8.2, 0.11, max(pixel.x, pixel.y)));
         albedo = mix(albedo, vec3(0.88,0.71,0.39), paint * (0.54 + weather));
         albedo += 0.035 * grain;
+    } else if (kind > 5.5) {
+        albedo = mix(vec3(0.54,0.49,0.41),vec3(0.96,0.59,0.19),shade);
+        shine = 0.15 * shade * shade;
     } else if (kind < 3.5 || kind > 4.5) {
         vec2 coord = world.xy * abs(n.z) + world.xz * abs(n.y) + world.zy * abs(n.x);
         weather = materialNoise(coord * 0.58) * 0.055 + materialNoise(coord * 0.12) * 0.075;
@@ -113,6 +116,7 @@ void main() {
         // Dark cast metal picks up a broad sky reflection along its rim.
         vec3 refl = reflect(-view,n);
         albedo = mix(vec3(0.16,0.16,0.16),vec3(0.48,0.51,0.54),smoothstep(-0.16,0.9,refl.y));
+        if (shade > 1.5) albedo = albedo * vec3(1.45,0.91,0.54) + vec3(0.15,0.05,0.01);
         shine = 0.64 * pow(max(dot(refl,Sun.xyz),0.0),34.0) * sun
               + 0.14 * pow(1.0 - max(dot(n,view),0.0),3.0);
     }

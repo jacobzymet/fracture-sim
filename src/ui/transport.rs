@@ -159,6 +159,7 @@ impl Hud {
             Action::Step if watching => Some("Period   ·   Next recorded frame"),
             Action::Step => Some("Period   ·   Pause and advance one tick"),
             Action::Speed => Some("T   ·   Cycle playback speed"),
+            Action::Effect(style) => Some(style.hint()),
             Action::Change(Param::Size) => Some("[ / ]   ·   Size     Right-click to restore"),
             Action::Change(Param::Velocity) => Some("J / K   ·   Speed     Right-click to restore"),
             Action::Change(Param::Weight) => Some("N / M   ·   Weight     Right-click to restore"),
@@ -259,8 +260,8 @@ impl Hud {
             ("Slow time", "T"),
             ("Instant replay", "L"),
             ("Choose / cycle scenes", "Tab / Page Up or Down"),
-            ("Rebuild blocks", "R"),
-            ("Start over", "Shift + R"),
+            ("Burst off / 1 / 2 / 3", "B"),
+            ("Rebuild / start over", "R / Shift + R"),
         ];
         let replay = [
             ("Return to live", "L"),
