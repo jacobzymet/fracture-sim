@@ -134,7 +134,15 @@ impl Sandbox {
     pub fn with_detail(scene: Scene, detail: Detail) -> Self {
         let grid = match detail {
             Detail::Standard => scene.build(),
-            Detail::Fine => scene.build().refined(),
+            Detail::Fine => {
+                let mut g = scene.build().refined();
+                // Balance deliberately drops most of its lattice at once.
+                // A complete pass is cheaper there than repairing the cache.
+                if scene != Scene::Balance {
+                    g.precompute();
+                }
+                g
+            }
         };
         let stats = Stats {
             total: grid.count(),

@@ -4,6 +4,7 @@ use glam::{ivec3, vec3, IVec3, Vec3};
 use std::collections::VecDeque;
 
 mod presets;
+mod updates;
 pub use presets::Scene;
 
 #[derive(Clone, Copy, Debug)]
@@ -31,6 +32,7 @@ pub struct Grid {
     pub origin: Vec3,
     cells: Vec<u8>,
     lots: Vec<Lot>,
+    cache: Option<Box<updates::Cache>>,
     // Maximum number of sideways bond transfers on a path to the base.
     span: u8,
 }
@@ -170,10 +172,12 @@ impl Grid {
             cells: vec![0; (dim.x * dim.y * dim.z) as usize],
             span,
             lots: Vec::new(),
+            cache: None,
         }
     }
 
     fn fill(&mut self, p: [i32; 3], size: [i32; 3], kind: u8) {
+        self.cache = None;
         let p = IVec3::from_array(p);
         let end = p + IVec3::from_array(size);
         assert!(p.cmpge(IVec3::ZERO).all() && end.cmple(self.dim).all());
@@ -205,6 +209,9 @@ impl Grid {
     // Merge only like materials for drawing. The shader still evaluates
     // every visible joint and every cell's tint in the original grid space.
     pub fn render_boxes(&self) -> Vec<BlockBox> {
+        if let Some(cache) = &self.cache {
+            return cache.drawing.clone();
+        }
         if !self.lots.is_empty() {
             return self
                 .lots
@@ -218,7 +225,7 @@ impl Grid {
     // A 0/1 breadth-first search: upward loads cost nothing, each sideways
     // transfer costs one. Disallowing downward transfer prevents hanging columns.
     // No per-frame lattice scan: recalculate only when some cells were removed.
-    fn detach_unsupported(&mut self) -> Vec<u8> {
+    fn support_field(&self) -> Vec<u8> {
         let w = self.dim.x as usize;
         let plane = (self.dim.x * self.dim.z) as usize;
         let mut dist = vec![u8::MAX; self.cells.len()];
@@ -260,6 +267,10 @@ impl Grid {
                 side(i + w);
             }
         }
+        dist
+    }
+    fn detach_unsupported(&mut self) -> Vec<u8> {
+        let mut dist = self.support_field();
         for (cost, kind) in dist.iter_mut().zip(&mut self.cells) {
             *cost = if *cost == u8::MAX {
                 std::mem::take(kind)
@@ -324,11 +335,10 @@ impl Grid {
     }
 
     fn fracture_local(&mut self, center: Vec3, radius: f32, base: IVec3, world: IVec3) -> Fracture {
-        let mut cut = vec![0; self.cells.len()];
+        let mut cut = Vec::new();
         let local = center - self.origin;
         let min = (local - radius - 1.).floor().as_ivec3().max(IVec3::ZERO);
         let end = (local + radius + 1.).ceil().as_ivec3().min(self.dim);
-        let mut n = 0;
         for y in min.y..end.y {
             for z in min.z..end.z {
                 for x in min.x..end.x {
@@ -345,31 +355,41 @@ impl Grid {
                         + (noise(seed as u32) - 0.5) * 0.52
                         + (noise(band as u32 ^ 0x57fe3af1) - 0.5) * (radius * 0.23).min(1.4);
                     if d <= r * r && self.cells[i] != 0 {
-                        cut[i] = std::mem::take(&mut self.cells[i]);
-                        n += 1;
+                        cut.push((i, std::mem::take(&mut self.cells[i])));
                     }
                 }
             }
         }
-        if n == 0 {
+        if cut.is_empty() {
             return Fracture::default();
         }
-        let lost = self.detach_unsupported();
-        let unsupported = lost.iter().filter(|&&v| v != 0).count();
-        let edge = ((n as f32 / 108.).cbrt().ceil() as i32).clamp(1, 10);
-        let panel = ((unsupported as f32 / 128.).cbrt().ceil() as i32).clamp(3, 44);
-        Fracture {
-            hit: self.partition(cut, edge, true),
-            dropped: if unsupported == 0 {
+        let edge = ((cut.len() as f32 / 108.).cbrt().ceil() as i32).clamp(1, 10);
+        let panel = |n: usize| ((n as f32 / 128.).cbrt().ceil() as i32).clamp(3, 44);
+        let dropped = if let Some(mut cache) = self.cache.take() {
+            let lost = cache.repair(self, &cut);
+            cache.update_mesh(self, &cut, &lost);
+            self.cache = Some(cache);
+            self.fragments(&lost, panel(lost.len()), false)
+        } else {
+            let lost = self.detach_unsupported();
+            let n = lost.iter().filter(|&&v| v != 0).count();
+            if n == 0 {
                 Vec::new()
             } else {
-                self.partition(lost, panel, false)
-            },
+                self.partition(lost, panel(n), false)
+            }
+        };
+        Fracture {
+            hit: self.fragments(&cut, edge, true),
+            dropped,
             changed: vec![0],
         }
     }
 
     pub fn anchored_boxes(&self) -> Vec<BlockBox> {
+        if let Some(cache) = &self.cache {
+            return cache.collision.clone();
+        }
         if !self.lots.is_empty() {
             return self
                 .lots
