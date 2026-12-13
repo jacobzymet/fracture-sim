@@ -16,6 +16,8 @@ Use an up-to-date desktop OpenGL driver with instancing (OpenGL 3.3 or later). O
 
 ## First run
 
+Click anywhere on the structure, wait a moment, then press `L`. Select **First break** to pause as the blocks separate. Drag to orbit around that moment, then use **Back to live** to pick up where you left off. Hover over a control for a short explanation.
+
 Open **Scenes** or press `Tab`. Each preview is a real view of that scene. Use the left and right arrows to switch categories and up and down to browse within a category. Try **Screen wall** for a first impact, **Balance** to watch a stack tumble, or **Skyline** to explore nine towers containing over 8.6 million blocks at Fine detail. **Fine** (the default) uses blocks half as wide, tall, and deep. The building keeps its size and gets eight times as many independently breakable cells. Choose **Standard** in the scene picker if you prefer a faster response on a slower computer. Select a preset to apply a change, or close the picker to cancel.
 
 | Action | Mouse / keyboard |
@@ -31,10 +33,13 @@ Open **Scenes** or press `Tab`. Each preview is a real view of that scene. Use t
 | Adjust size | Drag Size, press `[` / `]`, or scroll in first person |
 | Adjust launch speed | Drag Speed or use `J` / `K` |
 | Adjust sphere weight | Drag Weight or use `N` / `M` |
+| Restore a single slider / all three | Right-click its track / press `Backspace` |
 | Pause / resume | `Space` |
 | Pause and advance one physics tick | `.` |
 | Cycle 1×, 0.5×, 0.25×, 0.1× | `T` |
 | Reset blocks, keeping the view unless it would be inside a rebuilt wall | `R` |
+| Start over in this scene, including camera, sphere and clock | `Shift` + `R` or Shift-click Reset |
+| Review latest launch / back to live | `L` |
 | Choose a scene | `Tab`, then click a tile or use arrows and `Enter`. `Esc` cancels. |
 | Change block detail | In Scenes, click Standard / Fine or press `B`, then choose a scene or press `Enter` |
 | Previous / next scene | Header arrows or `Page Up` / `Page Down` |
@@ -45,6 +50,20 @@ Open **Scenes** or press `Tab`. Each preview is a real view of that scene. Use t
 Movement keys enter first person automatically. Look up and hold `W` to climb, or look down and hold `W` to descend. Release the keys to hover. You can fly over a building or through a large enough opening, but not through intact blocks or below ground.
 
 Speed and Weight are independent game multipliers for the **next** sphere. Click, drag or scroll on any slider. `T` changes the flow of time, not the speed of a new launch. You can move the camera while paused. A launch while paused waits for the next step or resume. Opening either the controls guide or scene picker temporarily stops the simulation. Switching scenes starts a fresh sandbox, keeping your sphere settings, time scale and pause setting.
+
+## Instant replay
+
+Once a launch has started, choose **Replay** or press `L`. The live sandbox waits. You can move the camera, even in first person, without changing the simulation.
+
+| In replay | Control |
+| --- | --- |
+| Go to any moment and pause | Drag the timeline |
+| Pause at the first fracture, marked by a triangle | **First break**, if any blocks broke |
+| Go back / forward one recorded frame | `,` / `.` or the two buttons at bottom right |
+| Rewind / play or pause / change playback speed | `R` / `Space` / `T` |
+| Restore the live camera, time scale and pause state | **Back to live** or `L` |
+
+Replay stores the most recent launch in memory, starting just before the sphere appears. It samples 30 times per simulated second, with extra frames for fractures. Motion is smoothed between compatible samples. The recording ends after 12 simulated seconds, when movement stops, or when the history reaches its 36 MiB data budget or frame limit. No video files are created. A new launch replaces the old recording; rebuilding, switching scenes or changing block detail clears it.
 
 ## What the numbers mean
 

@@ -88,6 +88,11 @@ impl Orbit {
         });
     }
     pub fn fly(&mut self, move_by: Vec3, game: &Sandbox) {
+        self.fly_with(move_by, |start, end| {
+            game.contact(start, end, 0.8).is_some()
+        });
+    }
+    pub fn fly_with(&mut self, move_by: Vec3, blocked: impl Fn(Vec3, Vec3) -> bool) {
         // The view ray is the forward axis, including pitch. Strafing
         // remains level, and the explicit lift keys stay world-vertical.
         let forward = -self.out();
@@ -108,7 +113,7 @@ impl Orbit {
             // Keep the near plane above ground and the play area inside
             // the far plane. There is no gravity or return-to-ground force.
             end = end.clamp(vec3(-900., 0.8, -900.), vec3(900., 1200., 900.));
-            if end != view.eye && game.contact(view.eye, end, 0.8).is_none() {
+            if end != view.eye && !blocked(view.eye, end) {
                 view.eye = end;
             }
         }

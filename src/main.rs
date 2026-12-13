@@ -3,6 +3,7 @@ mod display;
 mod focus;
 mod paint;
 mod render;
+mod replay;
 mod ui;
 
 use camera::Orbit;
@@ -13,6 +14,7 @@ use physics_destruction_sim::{
     sim::{self, Detail, Sandbox, Sphere, DT},
 };
 use render::Renderer;
+use replay::{Playback, Reel};
 use std::time::Instant;
 use ui::{Action, Hud, Param, Status, SPEEDS};
 
@@ -111,6 +113,7 @@ enum Drag {
     Orbit,
     Pan,
     Slider(Param),
+    Timeline,
 }
 
 struct App {
@@ -119,6 +122,11 @@ struct App {
     hud: Hud,
     camera: Orbit,
     game: Sandbox,
+    reel: Reel,
+    watch: Option<Playback>,
+    notice: Option<(&'static str, Instant)>,
+    shown_flight: bool,
+    return_hidden: bool,
     screenshot: Option<String>,
     offscreen: Option<(u32, u32)>,
     previous: Instant,
@@ -161,10 +169,13 @@ impl App {
         if opt.first_person {
             camera.toggle(&game);
         }
+        let mut reel = Reel::default();
         if opt.demo {
+            reel.begin(&game, None);
             game.example_launch();
             for _ in 0..opt.ticks {
                 game.advance();
+                reel.record(&game, false);
             }
             game.validate();
         }
@@ -175,6 +186,14 @@ impl App {
             hud,
             camera,
             game,
+            reel,
+            watch: None,
+            notice: (!opt.demo && !opt.first_person).then_some((
+                "Click to launch     ·     Drag to orbit     ·     WASD to fly",
+                now + std::time::Duration::from_secs(8),
+            )),
+            shown_flight: false,
+            return_hidden: false,
             screenshot: opt.screenshot,
             offscreen: opt
                 .offscreen
@@ -207,21 +226,33 @@ impl App {
         if !self.camera.first_person() && self.camera.fitted.is_some_and(|v| v != size) {
             self.camera = Orbit::frame(&self.game, size);
         }
+        let replay = self.watch.as_ref().map(|w| self.reel.sample(w.position));
         self.renderer.draw(
             self.ctx.as_mut(),
             &self.game,
             &self.camera,
+            replay.or_else(|| self.reel.live_sample(self.game.stats)),
             size.x / size.y,
             target,
         );
         let state = Status {
-            stats: self.game.stats,
+            stats: replay.map_or(self.game.stats, |r| r.frame.stats),
+            available: self.reel.available(),
+            replay: self.watch.as_ref().map(|w| ui::Transport {
+                position: w.position,
+                duration: self.reel.duration(),
+                first_break: self.reel.first_break(),
+            }),
+            notice: self.notice.and_then(|(msg, end)| {
+                let remaining = end.saturating_duration_since(Instant::now()).as_secs_f32();
+                (remaining > 0.).then_some((msg, (remaining * 4.).min(1.)))
+            }),
             scene: self.game.scene,
-            paused: self.paused,
+            paused: self.watch.as_ref().map_or(self.paused, |w| w.paused),
             sphere: self.sphere,
             captured: self.captured,
             first_person: self.camera.first_person(),
-            speed: self.speed,
+            speed: self.watch.as_ref().map_or(self.speed, |w| w.speed),
             fps: self.fps,
             show_help: self.help,
             browsing: self.browsing,
@@ -261,11 +292,84 @@ impl App {
             self.captured = active;
             window::set_cursor_grab(active);
             window::show_mouse(!active);
+            if active && !self.shown_flight {
+                self.shown_flight = true;
+                self.cue("W / S follow your view     ·     Q / E down and up     ·     Esc releases the mouse",5.5);
+            } else {
+                self.notice = None;
+            }
             self.mouse = Vec2::splat(-1.);
         }
         self.drag = Drag::Idle;
         self.arrow = [false; 4];
         self.movement = [false; 6];
+    }
+    fn cue(&mut self, text: &'static str, seconds: f32) {
+        self.notice = Some((
+            text,
+            Instant::now() + std::time::Duration::from_secs_f32(seconds),
+        ));
+    }
+    fn simulate(&mut self) {
+        self.game.advance();
+        self.reel.record(&self.game, false);
+    }
+    fn replay(&mut self) {
+        if let Some(watch) = self.watch.take() {
+            self.camera = watch.live_camera;
+            self.hidden = self.return_hidden;
+            self.capture(watch.was_captured && focus::foreground());
+            self.notice = None;
+            self.previous = Instant::now();
+            return;
+        }
+        self.reel.record(&self.game, true);
+        if !self.reel.available() {
+            self.cue(
+                if self.paused && self.game.stats.launches > 0 {
+                    "Resume or step to record the launch"
+                } else {
+                    "Launch a sphere to record a replay"
+                },
+                2.6,
+            );
+            return;
+        }
+        self.watch = Some(Playback::new(self.camera, self.captured, self.speed));
+        self.return_hidden = self.hidden;
+        self.hidden = false;
+        self.capture(false);
+        self.notice = None;
+        self.check_replay_view();
+        self.previous = Instant::now();
+    }
+    fn check_replay_view(&mut self) {
+        if let Some(w) = &self.watch {
+            let p = self.camera.eye();
+            if self.camera.first_person() && self.reel.sample(w.position).frame.blocked(p, p) {
+                self.capture(false);
+                self.camera = Orbit::frame(&self.game, extent());
+                self.cue(
+                    "Showing the whole scene · the previous view is inside a block",
+                    2.5,
+                );
+            }
+        }
+    }
+    fn scrub(&mut self) {
+        if let Some(w) = &mut self.watch {
+            w.scrub(ui::scrub_fraction(extent().x, self.mouse.x), &self.reel);
+            self.check_replay_view();
+        }
+    }
+    fn restore(&mut self) {
+        self.action(Action::Reset);
+        self.action(Action::Frame);
+        self.sphere = Sphere::default();
+        self.speed = 0;
+        self.paused = false;
+        self.hidden = false;
+        self.cue("Scene, camera and settings restored", 2.);
     }
     fn switch_view(&mut self) {
         self.camera.toggle(&self.game);
@@ -277,7 +381,49 @@ impl App {
     }
 
     fn action(&mut self, action: Action) {
+        if let Some(w) = &mut self.watch {
+            match action {
+                Action::Pause => {
+                    w.toggle(&self.reel);
+                    self.check_replay_view();
+                    return;
+                }
+                Action::Step | Action::Previous => {
+                    w.step(action == Action::Step, &self.reel);
+                    self.check_replay_view();
+                    return;
+                }
+                Action::Reset => {
+                    w.position = 0.;
+                    self.check_replay_view();
+                    return;
+                }
+                Action::Speed => {
+                    w.speed = (w.speed + 1) % SPEEDS.len();
+                    return;
+                }
+                Action::FirstBreak => {
+                    if let Some(t) = self.reel.first_break() {
+                        w.paused = true;
+                        w.position = t;
+                        self.check_replay_view();
+                    }
+                    return;
+                }
+                Action::Scrub => {
+                    self.drag = Drag::Timeline;
+                    self.scrub();
+                    return;
+                }
+                Action::Choose(_) | Action::Detail(_) | Action::Change(_) | Action::Browse => {
+                    return
+                }
+                _ => {}
+            }
+        }
         match action {
+            Action::Replay => self.replay(),
+            Action::Scrub | Action::Previous | Action::FirstBreak => {}
             Action::Camera => self.switch_view(),
             Action::Detail(d) => self.selection = d,
             Action::Browse => {
@@ -300,6 +446,8 @@ impl App {
                 self.drag = Drag::Idle;
                 if scene != self.game.scene || self.selection != self.game.detail {
                     let was_flying = self.camera.first_person();
+                    self.reel.clear();
+                    self.notice = None;
                     self.game = Sandbox::with_detail(scene, self.selection);
                     self.camera = Orbit::frame(&self.game, extent());
                     if was_flying {
@@ -310,16 +458,20 @@ impl App {
                 }
             }
             Action::Pause => {
+                self.notice = None;
                 self.paused = !self.paused;
                 self.accumulator = 0.;
             }
             Action::Step => {
+                self.notice = None;
                 self.paused = true;
                 self.accumulator = 0.;
-                self.game.advance();
+                self.simulate();
             }
             Action::Speed => self.speed = (self.speed + 1) % SPEEDS.len(),
             Action::Reset => {
+                self.reel.clear();
+                self.notice = None;
                 self.game = Sandbox::with_detail(self.game.scene, self.game.detail);
                 // A reset can rebuild blocks around a camera that flew
                 // through a previous opening. Never leave the viewer trapped.
@@ -350,6 +502,15 @@ impl App {
     }
 
     fn launch(&mut self, p: Vec2) {
+        if self.watch.is_some() {
+            return;
+        }
+        self.reel
+            .begin(&self.game, self.renderer.current_surface(&self.game));
+        self.notice = None;
+        if self.paused {
+            self.cue("Paused · Space to resume or period to step", 3.);
+        }
         let direction = self.camera.ray(p, extent());
         let eye = self.camera.eye();
         self.game.from_view(eye, direction, self.sphere);
@@ -363,6 +524,7 @@ impl App {
             }
             Drag::Orbit => self.camera.rotate(delta),
             Drag::Pan => self.camera.pan(delta, extent().y),
+            Drag::Timeline => self.scrub(),
             Drag::Slider(kind) => self.hud.adjust(kind, self.mouse.x, &mut self.sphere),
             _ => {}
         }
@@ -373,12 +535,13 @@ impl App {
             return;
         }
         let cursor = match self.drag {
-            Drag::Slider(_) => CursorIcon::EWResize,
+            Drag::Slider(_) | Drag::Timeline => CursorIcon::EWResize,
             Drag::Pan | Drag::Orbit => CursorIcon::Move,
             _ => match self.hud.hit(self.mouse) {
+                Action::View if self.watch.is_some() => CursorIcon::Move,
                 Action::View => CursorIcon::Crosshair,
                 Action::None => CursorIcon::Default,
-                Action::Change(_) => CursorIcon::EWResize,
+                Action::Change(_) | Action::Scrub => CursorIcon::EWResize,
                 _ => CursorIcon::Pointer,
             },
         };
@@ -407,7 +570,12 @@ impl EventHandler for App {
                 * dt
                 * if self.shift { 90. } else { 30. };
             if move_by != Vec3::ZERO {
-                self.camera.fly(move_by, &self.game);
+                if let Some(w) = &self.watch {
+                    let frame = self.reel.sample(w.position).frame;
+                    self.camera.fly_with(move_by, |a, b| frame.blocked(a, b));
+                } else {
+                    self.camera.fly(move_by, &self.game);
+                }
             }
         }
         if self.arrow.iter().any(|&v| v) {
@@ -415,10 +583,12 @@ impl EventHandler for App {
             self.camera
                 .rotate(vec2(left - right, up - down) * dt * 160.);
         }
-        if !self.paused {
+        if let Some(w) = &mut self.watch {
+            w.advance(dt, &self.reel);
+        } else if !self.paused {
             self.accumulator += dt * SPEEDS[self.speed];
             while self.accumulator >= DT {
-                self.game.advance();
+                self.simulate();
                 self.accumulator -= DT;
             }
         }
@@ -478,8 +648,17 @@ impl EventHandler for App {
         self.mouse = vec2(x, y) / scale();
         let action = self.hud.hit(self.mouse);
         if action != Action::View {
-            if btn == MouseButton::Left {
-                self.action(action);
+            if btn == MouseButton::Right && self.watch.is_none() {
+                if let Action::Change(kind) = action {
+                    kind.restore(&mut self.sphere);
+                    self.cue("Default value restored", 1.45);
+                }
+            } else if btn == MouseButton::Left {
+                if action == Action::Reset && self.shift && self.watch.is_none() {
+                    self.restore();
+                } else {
+                    self.action(action);
+                }
             }
         } else if !self.help && self.browsing.is_none() {
             if self.camera.first_person() {
@@ -491,6 +670,7 @@ impl EventHandler for App {
             self.drag = match btn {
                 MouseButton::Middle => Drag::Pan,
                 MouseButton::Left | MouseButton::Right if self.shift => Drag::Pan,
+                MouseButton::Left if self.watch.is_some() => Drag::Orbit,
                 MouseButton::Left => Drag::Pending(self.mouse),
                 MouseButton::Right => Drag::Orbit,
                 _ => Drag::Idle,
@@ -525,6 +705,12 @@ impl EventHandler for App {
         } else {
             y
         };
+        if self.watch.is_some() {
+            if !self.camera.first_person() {
+                self.camera.zoom(ticks.clamp(-6., 6.));
+            }
+            return;
+        }
         if let Action::Change(kind) = self.hud.hit(self.mouse) {
             kind.step(&mut self.sphere, ticks);
         } else if self.camera.first_person() {
@@ -543,7 +729,10 @@ impl EventHandler for App {
                 self.action(Action::Browse);
             } else if self.help {
                 self.action(Action::Help);
+            } else if self.watch.is_some() {
+                self.replay();
             } else {
+                self.notice = None;
                 self.hidden = false;
                 self.drag = Drag::Idle;
             }
@@ -554,6 +743,36 @@ impl EventHandler for App {
             return;
         }
         if self.help {
+            return;
+        }
+        if key == L && !repeat && !mods.alt && !mods.logo && !mods.ctrl && self.browsing.is_none() {
+            self.replay();
+            return;
+        }
+        if self.watch.is_some()
+            && matches!(
+                key,
+                Tab | PageUp
+                    | PageDown
+                    | Key1
+                    | Key2
+                    | Key3
+                    | Key4
+                    | Key5
+                    | Key6
+                    | Key7
+                    | Key8
+                    | Key9
+                    | Key0
+                    | J
+                    | K
+                    | N
+                    | M
+                    | LeftBracket
+                    | RightBracket
+                    | Backspace
+            )
+        {
             return;
         }
         if key == Tab && !mods.alt && !mods.logo && !repeat {
@@ -615,7 +834,13 @@ impl EventHandler for App {
             Space => self.action(Action::Pause),
             Period => self.action(Action::Step),
             T => self.action(Action::Speed),
+            R if self.shift && self.watch.is_none() => self.restore(),
             R => self.action(Action::Reset),
+            Comma => self.action(Action::Previous),
+            Backspace => {
+                self.sphere = Sphere::default();
+                self.cue("Sphere settings restored", 1.8);
+            }
             F => self.action(Action::Frame),
             H => self.hidden = !self.hidden,
             _ => {}

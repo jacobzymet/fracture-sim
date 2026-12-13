@@ -1,6 +1,6 @@
 //! Native OpenGL renderer, shared across Apple and Windows desktop builds.
 //! Anchored masonry is uploaded once per fracture, not once per frame.
-use crate::camera::Orbit;
+use crate::{camera::Orbit, replay::Sample};
 use glam::{vec3, Mat4, Quat, Vec3};
 use miniquad::*;
 use physics_destruction_sim::{grid::noise, sim::Sandbox};
@@ -20,13 +20,31 @@ struct Vertex {
 
 #[derive(Clone, Copy)]
 #[repr(C)]
-struct Instance {
+pub struct Instance {
     placement: [f32; 4],
     size: [f32; 4],
     rotation: [f32; 4],
 }
 
 impl Instance {
+    pub fn intersects(self, lo: Vec3, hi: Vec3) -> bool {
+        let center = Vec3::from_slice(&self.placement);
+        let half = Vec3::from_slice(&self.size) * 0.5;
+        (center + half).cmpge(lo).all() && (center - half).cmple(hi).all()
+    }
+    fn blend(self, next: Self, t: f32) -> Self {
+        if t == 0. {
+            return self;
+        }
+        let p = Vec3::from_slice(&self.placement).lerp(Vec3::from_slice(&next.placement), t);
+        let q = Quat::from_array(self.rotation).lerp(Quat::from_array(next.rotation), t);
+        Self {
+            placement: p.extend(self.placement[3]).to_array(),
+            rotation: q.to_array(),
+            size: self.size,
+        }
+    }
+
     fn new(center: Vec3, size: Vec3, rotation: Quat, kind: f32, shade: f32) -> Self {
         Self {
             placement: center.extend(kind).to_array(),
@@ -252,6 +270,53 @@ struct Uniforms {
     sun: [f32; 4],
 }
 
+pub fn fixed_instances(sim: &Sandbox) -> Vec<Instance> {
+    let mut out = vec![];
+    for b in sim.grid.render_boxes() {
+        out.push(Instance::new(
+            b.center(sim.grid.origin) * sim.detail.cell_size(),
+            b.size.as_vec3() * sim.detail.cell_size(),
+            Quat::IDENTITY,
+            sim.grid.get(b.min) as f32,
+            0.995,
+        ));
+    }
+    out
+}
+pub fn moving_instances(sim: &Sandbox, pieces: &mut Vec<Instance>, balls: &mut Vec<Instance>) {
+    pieces.clear();
+    sim.for_rubble(|block, center, rotation| {
+        let seed = block.min.x + 911 * block.min.y + 17_471 * block.min.z;
+        let tint =
+            (0.955 + noise(seed as u32) * 0.05) * if block.material == 2 { 0.81 } else { 1. };
+        pieces.push(Instance::new(
+            center,
+            (block.size.as_vec3() - 0.02) * sim.detail.cell_size(),
+            rotation,
+            if block.material == 5 { 5. } else { 3. },
+            tint,
+        ));
+    });
+    balls.clear();
+    sim.for_balls(|center, radius| {
+        balls.push(Instance::new(
+            center,
+            Vec3::splat(radius * 2.),
+            Quat::IDENTITY,
+            4.,
+            1.,
+        ))
+    });
+}
+fn interpolated(dst: &mut Vec<Instance>, before: &[Instance], after: &[Instance], mix: f32) {
+    dst.clear();
+    if mix == 0. {
+        dst.extend_from_slice(before);
+    } else {
+        dst.extend(before.iter().zip(after).map(|(&a, &b)| a.blend(b, mix)));
+    }
+}
+
 pub struct Renderer {
     ground: Batch,
     static_blocks: Batch,
@@ -262,8 +327,10 @@ pub struct Renderer {
     scene_pipe: Pipeline,
     cached: Option<(usize, usize)>,
     old_tick: u64,
+    old_mix: f32,
     old_active: usize,
     old_launches: usize,
+    old_bodies: usize,
 }
 
 impl Renderer {
@@ -312,8 +379,10 @@ impl Renderer {
             scene_pipe,
             cached: None,
             old_tick: 0,
+            old_mix: 0.,
             old_active: 0,
             old_launches: 0,
+            old_bodies: 0,
         }
     }
 
@@ -321,47 +390,40 @@ impl Renderer {
         self.cached = None;
     }
 
-    fn anchored(&mut self, ctx: &mut Context, sim: &Sandbox) {
-        let out = &mut self.static_blocks.instances;
-        out.clear();
-        for b in sim.grid.render_boxes() {
-            out.push(Instance::new(
-                b.center(sim.grid.origin) * sim.detail.cell_size(),
-                b.size.as_vec3() * sim.detail.cell_size(),
-                Quat::IDENTITY,
-                sim.grid.get(b.min) as f32,
-                0.995,
-            ));
+    pub fn current_surface(&self, sim: &Sandbox) -> Option<&[Instance]> {
+        (self.cached == Some((sim.stats.total, sim.stats.broken)))
+            .then_some(&self.static_blocks.instances)
+    }
+
+    fn anchored(&mut self, ctx: &mut Context, sim: &Sandbox, sample: Option<Sample<'_>>) {
+        if let Some(view) = sample {
+            self.static_blocks.instances.clear();
+            self.static_blocks
+                .instances
+                .extend_from_slice(&view.frame.fixed);
+        } else {
+            self.static_blocks.instances = fixed_instances(sim);
         }
         self.static_blocks.upload(ctx);
     }
-
-    fn moving(&mut self, ctx: &mut Context, sim: &Sandbox) {
-        let pieces = &mut self.chunks.instances;
-        pieces.clear();
-        sim.for_rubble(|block, center, rotation| {
-            let seed = block.min.x + 911 * block.min.y + 17_471 * block.min.z;
-            let tint =
-                (0.955 + noise(seed as u32) * 0.05) * if block.material == 2 { 0.81 } else { 1. };
-            pieces.push(Instance::new(
-                center,
-                (block.size.as_vec3() - 0.02) * sim.detail.cell_size(),
-                rotation,
-                if block.material == 5 { 5. } else { 3. },
-                tint,
-            ));
-        });
+    fn moving(&mut self, ctx: &mut Context, sim: &Sandbox, sample: Option<Sample<'_>>) {
+        if let Some(view) = sample {
+            interpolated(
+                &mut self.chunks.instances,
+                &view.frame.pieces,
+                &view.next.pieces,
+                view.mix,
+            );
+            interpolated(
+                &mut self.balls.instances,
+                &view.frame.balls,
+                &view.next.balls,
+                view.mix,
+            );
+        } else {
+            moving_instances(sim, &mut self.chunks.instances, &mut self.balls.instances);
+        }
         self.chunks.upload(ctx);
-        self.balls.instances.clear();
-        sim.for_balls(|center, radius| {
-            self.balls.instances.push(Instance::new(
-                center,
-                Vec3::splat(radius * 2.),
-                Quat::IDENTITY,
-                4.,
-                1.,
-            ))
-        });
         self.balls.upload(ctx);
     }
 
@@ -370,22 +432,29 @@ impl Renderer {
         ctx: &mut Context,
         sim: &Sandbox,
         camera: &Orbit,
+        sample: Option<Sample<'_>>,
         aspect: f32,
         target: Option<RenderPass>,
     ) {
-        let key = (sim.stats.total, sim.stats.broken);
+        let stats = sample.map_or(sim.stats, |s| s.frame.stats);
+        let mix = sample.map_or(0., |s| s.mix);
+        let key = (stats.total, stats.broken);
         let rebuild = self.cached != Some(key);
         if rebuild {
-            self.anchored(ctx, sim);
+            self.anchored(ctx, sim, sample);
             self.cached = Some(key);
         }
         let changed = rebuild
-            || (self.old_tick != sim.stats.ticks && (self.old_active + sim.stats.active > 0))
-            || self.old_launches != sim.stats.launches
-            || self.old_active != sim.stats.active;
-        self.old_tick = sim.stats.ticks;
-        self.old_active = sim.stats.active;
-        self.old_launches = sim.stats.launches;
+            || self.old_mix != mix
+            || (self.old_tick != stats.ticks && (self.old_active + stats.active > 0))
+            || self.old_bodies != stats.bodies
+            || self.old_launches != stats.launches
+            || self.old_active != stats.active;
+        self.old_mix = mix;
+        self.old_tick = stats.ticks;
+        self.old_active = stats.active;
+        self.old_launches = stats.launches;
+        self.old_bodies = stats.bodies;
 
         let dim = sim.dimensions();
         let reach = dim.length() * 0.74 + 13.;
@@ -394,7 +463,7 @@ impl Renderer {
         let light = Mat4::orthographic_rh_gl(-reach, reach, -reach, reach, 1., reach * 4.)
             * Mat4::look_at_rh(focus + sun * (2. * reach), focus, Vec3::Y);
         if changed {
-            self.moving(ctx, sim);
+            self.moving(ctx, sim, sample);
             ctx.begin_pass(
                 Some(self.shadow_pass),
                 PassAction::clear_color(1., 1., 1., 1.),

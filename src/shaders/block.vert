@@ -9,6 +9,7 @@ in vec4 Rotation;
 uniform mat4 ViewProj;
 uniform mat4 LightProj;
 uniform vec4 Lot;
+uniform vec4 Eye;
 
 out vec3 world;
 out vec3 normal;
@@ -32,5 +33,11 @@ void main() {
     kind = Placement.w;
     shade = Size.w;
     gl_Position = ViewProj * vec4(world, 1.0);
+    // At launch a stationary sphere can cover the entire viewport before
+    // the first live tick. Clip only the near-eye mesh, not its simulation
+    // or shadow. Orbiting away still reveals it while the scene is paused.
+    if (kind == 4.0 && distance(Eye.xyz, Placement.xyz) < 1.5 * Size.x) {
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    }
     sunClip = LightProj * vec4(world, 1.0);
 }

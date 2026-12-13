@@ -1,10 +1,12 @@
 use crate::paint::{Paint, Tint};
+mod transport;
 use glam::{vec2, Vec2};
 use miniquad::{Context, RenderPass};
 use physics_destruction_sim::{
     grid::Scene,
     sim::{Detail, Sphere, Stats},
 };
+pub use transport::{scrub_fraction, Transport};
 
 const BAR: Tint = [0.093, 0.105, 0.115, 1.];
 const PAPER: Tint = [0.957, 0.960, 0.951, 1.];
@@ -59,6 +61,9 @@ impl Param {
             self.read(*s) + delta * if self == Self::Velocity { 0.05 } else { 0.1 },
         );
     }
+    pub fn restore(self, s: &mut Sphere) {
+        self.assign(s, self.read(Sphere::default()));
+    }
     fn name(self) -> &'static str {
         match self {
             Self::Size => "Size",
@@ -75,6 +80,10 @@ pub enum Action {
     Choose(Scene),
     Detail(Detail),
     Browse,
+    Replay,
+    Scrub,
+    FirstBreak,
+    Previous,
     Pause,
     Reset,
     Step,
@@ -88,6 +97,9 @@ pub enum Action {
 #[derive(Clone, Copy)]
 pub struct Status {
     pub stats: Stats,
+    pub replay: Option<Transport>,
+    pub available: bool,
+    pub notice: Option<(&'static str, f32)>,
     pub scene: Scene,
     pub selection: Detail,
     pub paused: bool,
@@ -172,6 +184,7 @@ pub struct Hud {
     paint: Paint,
     hits: Vec<(Action, Rect)>,
     track: [Rect; 3],
+    hovered: Option<(Action, std::time::Instant)>,
 }
 
 impl Hud {
@@ -180,6 +193,7 @@ impl Hud {
             paint: Paint::new(ctx),
             hits: Vec::new(),
             track: [[0.; 4]; 3],
+            hovered: None,
         }
     }
 
@@ -227,68 +241,86 @@ impl Hud {
 
     fn header(&mut self, s: &Status, w: f32, p: Vec2) {
         self.hits.push((Action::None, [0., 0., w, TOP]));
-        let compact = w < 1000.;
+        let compact = w < 1100.;
+        let short = w < 990.;
+        let tiny = w < 868.;
+        let watching = s.replay.is_some();
         self.paint.rect(0., 0., w, TOP, BAR);
-        self.button(
-            [12., 9., if compact { 36. } else { 128. }, 38.],
-            Action::Frame,
-            p,
-        );
-        self.logo(31., 28.);
-        if !compact {
-            self.paint.text("Fracture", 53., 27., 18., true, PAPER);
-        }
-        let mut x = if compact { 56. } else { 152. };
-        self.paint.rect(x, 15., 1., 26., LINE);
-        x += if compact { 6. } else { 17. };
-        self.button([x, 10., 100., 36.], Action::Browse, p);
-        for i in 0..2 {
-            for j in 0..2 {
-                self.paint
-                    .rect(x + 11. + i as f32 * 8., 21. + j as f32 * 8., 6., 6., QUIET);
-            }
-        }
-        self.paint.text("Scenes", x + 34., 27., 14., true, PAPER);
-        self.paint.line([x + 84., 26.], [x + 88., 30.], 1.6, QUIET);
-        self.paint.line([x + 88., 30.], [x + 92., 26.], 1.6, QUIET);
-        x += if compact { 104. } else { 116. };
-        let short = w < 920.;
-        let width = if short {
-            105.
-        } else if compact {
-            122.
+        let mode_x = if watching {
+            self.return_button(s, p)
         } else {
-            142.
-        };
-        let gap = if short { 0. } else { 35. };
-        self.button([x + gap, 10., width, 36.], Action::Browse, p);
-        self.paint.centered(
-            s.scene.name(),
-            x + gap + width * 0.5,
-            27.,
-            14.,
-            true,
-            ACCENT,
-        );
-        if !short {
-            for (origin, step) in [(x, -1), (x + width + 35., 1)] {
-                self.button(
-                    [origin, 10., 35., 36.],
-                    Action::Choose(s.scene.offset(step)),
-                    p,
-                );
-                let dx = step as f32 * 2.5;
-                for v in [-1., 1.] {
-                    self.paint.line(
-                        [origin + 17.5 - dx, 28. + v * 5.],
-                        [origin + 17.5 + dx, 28.],
-                        1.7,
-                        QUIET,
-                    );
+            self.button(
+                [12., 9., if compact { 36. } else { 128. }, 38.],
+                Action::Frame,
+                p,
+            );
+            self.logo(31., 28.);
+            if !compact {
+                self.paint.text("Fracture", 53., 27., 18., true, PAPER);
+            }
+            let mut x = if compact { 56. } else { 152. };
+            self.paint.rect(x, 15., 1., 26., LINE);
+            x += if compact { 6. } else { 17. };
+            self.button(
+                [x, 10., if tiny { 36. } else { 100. }, 36.],
+                Action::Browse,
+                p,
+            );
+            for i in 0..2 {
+                for j in 0..2 {
+                    self.paint
+                        .rect(x + 11. + i as f32 * 8., 21. + j as f32 * 8., 6., 6., QUIET);
                 }
             }
-        }
-        let mode_x = x + 2. * gap + width + if short { 2. } else { 10. };
+            if !tiny {
+                self.paint.text("Scenes", x + 34., 27., 14., true, PAPER);
+                self.paint.line([x + 84., 26.], [x + 88., 30.], 1.6, QUIET);
+                self.paint.line([x + 88., 30.], [x + 92., 26.], 1.6, QUIET);
+            }
+            x += if tiny {
+                40.
+            } else if compact {
+                104.
+            } else {
+                116.
+            };
+            let width = if short {
+                105.
+            } else if compact {
+                122.
+            } else {
+                142.
+            };
+            let gap = if short { 0. } else { 35. };
+            self.button([x + gap, 10., width, 36.], Action::Browse, p);
+            self.paint.centered(
+                s.scene.name(),
+                x + gap + width * 0.5,
+                27.,
+                14.,
+                true,
+                ACCENT,
+            );
+            if !short {
+                for (origin, step) in [(x, -1), (x + width + 35., 1)] {
+                    self.button(
+                        [origin, 10., 35., 36.],
+                        Action::Choose(s.scene.offset(step)),
+                        p,
+                    );
+                    let dx = step as f32 * 2.5;
+                    for v in [-1., 1.] {
+                        self.paint.line(
+                            [origin + 17.5 - dx, 28. + v * 5.],
+                            [origin + 17.5 + dx, 28.],
+                            1.7,
+                            QUIET,
+                        );
+                    }
+                }
+            }
+            x + 2. * gap + width + if short { 2. } else { 10. }
+        };
         let button_w = if short { 100. } else { 122. };
         self.button([mode_x, 10., button_w, 36.], Action::Camera, p);
         let mode = if s.first_person {
@@ -307,16 +339,24 @@ impl Hud {
         let chip = mode_x + button_w - 13.;
         self.paint.pill([chip - 9., 18., 18., 20.], 3., LINE);
         self.paint.centered("V", chip, 27.5, 11., true, PAPER);
-        if w - mode_x - button_w > 570. {
+        let reset_x = w - 398.;
+        let left = mode_x + button_w;
+        let limit = if watching {
+            reset_x
+        } else {
+            self.replay_button(s, p, reset_x, left)
+        };
+        if limit - left > 172. {
             let hint = if s.captured {
-                "Esc for controls"
+                "Esc to free mouse"
             } else if s.first_person {
                 "Click to look around"
+            } else if watching {
+                "Drag to orbit"
             } else {
                 "WASD to fly"
             };
-            self.paint
-                .text(hint, mode_x + button_w + 8., 27., 13., false, QUIET);
+            self.paint.text(hint, left + 13., 27., 13., false, QUIET);
         }
         let q = w - 34.;
         self.button([q - 17., 11., 34., 34.], Action::Help, p);
@@ -339,7 +379,13 @@ impl Hud {
             self.paint.rect(x + 23., 22., 3., 12., BAR);
         }
         self.paint.text(
-            if s.paused { "Resume" } else { "Pause" },
+            if s.replay.is_some_and(|r| r.position >= r.duration) {
+                "Play"
+            } else if s.paused {
+                "Resume"
+            } else {
+                "Pause"
+            },
             x + if s.paused { 29. } else { 35. },
             27.,
             14.,
@@ -371,7 +417,14 @@ impl Hud {
         }
         self.paint
             .triangle([ox - 8., 20.], [ox - 8., 27.], [ox - 1., 26.], PAPER);
-        self.paint.text("Reset", x - 207., 27., 14., true, PAPER);
+        self.paint.text(
+            if watching { "Restart" } else { "Reset" },
+            x - 207.,
+            27.,
+            14.,
+            true,
+            PAPER,
+        );
     }
 
     fn footer(&mut self, s: &Status, extent: Vec2, p: Vec2) {
@@ -423,7 +476,7 @@ impl Hud {
             );
         }
         let end = 20. + 3. * rail + 2. * gap;
-        if x - end > 230. {
+        if x - end > 230. && s.notice.is_none() {
             let hint = if s.captured {
                 "W / S follow view   ·   Q / E lift"
             } else if s.first_person {
@@ -622,53 +675,6 @@ impl Hud {
         }
     }
 
-    fn help(&mut self, extent: Vec2, mouse: Vec2) {
-        let w = 558.;
-        let h = 410.;
-        let x = (extent.x - w) * 0.5;
-        let y = (extent.y - h) * 0.5;
-        self.hits.push((Action::Help, [0., 0., extent.x, extent.y]));
-        self.hits.push((Action::None, [x, y, w, h]));
-        self.paint
-            .rect(0., 0., extent.x, extent.y, [0.035, 0.04, 0.05, 0.45]);
-        self.paint.pill([x, y, w, h], 10., BAR);
-        self.paint
-            .text("Controls", x + 24., y + 31., 19., true, PAPER);
-        self.button([x + w - 54., y + 13., 36., 36.], Action::Help, mouse);
-        self.paint
-            .centered("×", x + w - 36., y + 30., 23., false, PAPER);
-        self.paint.rect(x + 24., y + 58., w - 48., 1., LINE);
-        for (i, (name, key)) in [
-            ("Launch a sphere", "Click"),
-            ("Orbit / first person", "V"),
-            ("Fly along view / strafe", "W S / A D"),
-            ("Down / up / faster", "Q / E / Shift"),
-            ("Release mouse / resume", "Esc / click in view"),
-            ("Orbit / pan", "Drag / Shift + drag"),
-            ("Zoom in orbit", "Scroll or + / −"),
-            ("Size / speed / weight", "[ ] / J K / N M"),
-            ("Pause / advance one step", "Space / period"),
-            ("Slow time", "T"),
-            ("Choose / cycle scenes", "Tab / Page Up or Down"),
-            ("Reset / reframe from orbit", "R / F"),
-            ("Hide controls / show this guide", "H / ?"),
-        ]
-        .iter()
-        .enumerate()
-        {
-            let cy = y + 80. + i as f32 * 25.;
-            self.paint.text(name, x + 24., cy, 14., false, QUIET);
-            self.paint.text(
-                key,
-                x + w - 24. - self.paint.width(key, 14., true),
-                cy,
-                14.,
-                true,
-                PAPER,
-            );
-        }
-    }
-
     pub fn draw(
         &mut self,
         ctx: &mut Context,
@@ -680,7 +686,16 @@ impl Hud {
         self.hits.clear();
         if !s.hidden {
             self.header(s, extent.x, mouse);
-            self.footer(s, extent, mouse);
+            if let Some(replay) = s.replay {
+                self.timeline(replay, extent, mouse);
+            } else {
+                self.footer(s, extent, mouse);
+            }
+            if !s.show_help && s.browsing.is_none() {
+                self.guidance(s, extent, mouse);
+            } else {
+                self.hovered = None;
+            }
             if s.captured {
                 let c = extent * 0.5;
                 self.paint.disc(c.x, c.y, 2.9, [0.05, 0.05, 0.08, 0.68]);
@@ -690,7 +705,7 @@ impl Hud {
         if let Some(focus) = s.browsing {
             self.browser(extent, mouse, s.scene, focus, s.selection);
         } else if s.show_help {
-            self.help(extent, mouse);
+            self.help(extent, mouse, s.replay.is_some());
         }
         self.paint.submit(ctx, extent, target);
     }
