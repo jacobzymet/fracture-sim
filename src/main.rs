@@ -5,7 +5,7 @@ mod render;
 mod ui;
 
 use camera::Orbit;
-use glam::{vec2, Vec2, Vec3};
+use glam::{vec2, Vec2};
 use miniquad::*;
 use physics_destruction_sim::{
     grid::Scene,
@@ -287,19 +287,14 @@ impl App {
     fn launch(&mut self, p: Vec2) {
         let direction = self.camera.ray(p, extent());
         let eye = self.camera.eye();
-        // Start ahead of the lens, never beyond the near side of the test volume.
-        let lo = self.game.grid.origin - self.radius;
-        let hi = self.game.grid.origin + self.game.grid.dim.as_vec3() + self.radius;
-        let entry = ((lo - eye) / direction)
-            .min((hi - eye) / direction)
-            .max_element();
-        let advance = (entry - 13.)
-            .max(0.)
-            .min((self.camera.distance - 48.).max(self.camera.distance * 0.72));
-        let origin = eye + direction * advance;
-        if origin.is_finite() && direction != Vec3::ZERO {
-            self.game.launch(origin, direction, self.radius);
-        }
+        self.game.from_view(
+            eye,
+            direction,
+            sim::Sphere {
+                radius: self.radius,
+                ..sim::Sphere::default()
+            },
+        );
     }
 
     fn handle_drag(&mut self, delta: Vec2) {

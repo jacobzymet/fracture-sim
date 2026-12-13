@@ -9,6 +9,39 @@ pub const DT: f32 = 1. / 90.;
 pub const MIN_SIZE: f32 = 0.65;
 pub const MAX_SIZE: f32 = 5.5;
 pub const DEFAULT_SIZE: f32 = 2.6;
+// Arbitrary sandbox units throughout; the two multipliers are independent.
+const BASE_SPEED: f32 = 520.;
+const BASE_MASS: f32 = 160.;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sphere {
+    pub radius: f32,
+    pub speed: f32,
+    pub weight: f32,
+}
+impl Default for Sphere {
+    fn default() -> Self {
+        Self {
+            radius: DEFAULT_SIZE,
+            speed: 1.,
+            weight: 1.,
+        }
+    }
+}
+impl Sphere {
+    pub const SIZE: (f32, f32) = (MIN_SIZE, MAX_SIZE);
+    pub const SPEED: (f32, f32) = (0.25, 2.);
+    pub const WEIGHT: (f32, f32) = (0.25, 4.);
+    fn checked(self) -> Option<Self> {
+        if !self.radius.is_finite() || !self.speed.is_finite() || !self.weight.is_finite() {
+            return None;
+        }
+        Some(Self {
+            radius: self.radius.clamp(Self::SIZE.0, Self::SIZE.1),
+            speed: self.speed.clamp(Self::SPEED.0, Self::SPEED.1),
+            weight: self.weight.clamp(Self::WEIGHT.0, Self::WEIGHT.1),
+        })
+    }
+}
 const MAX_BALLS: usize = 14;
 const MAX_RUBBLE: usize = 1800;
 
@@ -23,6 +56,7 @@ fn game_vec(v: &Vector<f32>) -> Vec3 {
 struct Ball {
     handle: RigidBodyHandle,
     radius: f32,
+    weight: f32,
     age: u32,
     spent: bool,
 }
@@ -142,13 +176,41 @@ impl Sandbox {
     }
 
     pub fn launch(&mut self, origin: Vec3, direction: Vec3, radius: f32) {
-        let Some(dir) = direction.try_normalize() else {
+        self.launch_sphere(
+            origin,
+            direction,
+            Sphere {
+                radius,
+                ..Sphere::default()
+            },
+        );
+    }
+
+    pub fn from_view(&mut self, eye: Vec3, direction: Vec3, settings: Sphere) {
+        let (Some(dir), Some(settings)) = (direction.try_normalize(), settings.checked()) else {
             return;
         };
-        if !origin.is_finite() || !radius.is_finite() {
+        if !eye.is_finite() {
             return;
         }
-        let radius = radius.clamp(MIN_SIZE, MAX_SIZE);
+        // A near-camera offset only. Sweeping this gap prevents spawning
+        // through a wall even when the camera is close to a surface.
+        let start = eye + dir * (settings.radius + 0.8);
+        let pos = self
+            .grid
+            .contact(eye, start, settings.radius)
+            .unwrap_or(start);
+        self.launch_sphere(pos, dir, settings);
+    }
+
+    pub fn launch_sphere(&mut self, origin: Vec3, direction: Vec3, settings: Sphere) {
+        let (Some(dir), Some(settings)) = (direction.try_normalize(), settings.checked()) else {
+            return;
+        };
+        if !origin.is_finite() {
+            return;
+        }
+        let radius = settings.radius;
         if self.balls.len() >= MAX_BALLS {
             let oldest = self.balls.remove(0);
             self.remove_body(oldest.handle);
@@ -158,13 +220,13 @@ impl Sandbox {
         let handle = self.bodies.insert(
             RigidBodyBuilder::dynamic()
                 .translation(na_vec(pos))
-                .linvel(na_vec(dir * 125.))
+                .linvel(na_vec(dir * (BASE_SPEED * settings.speed)))
                 .angular_damping(1.0)
                 .ccd_enabled(true),
         );
         self.colliders.insert_with_parent(
             ColliderBuilder::ball(radius)
-                .density(2.4)
+                .mass(BASE_MASS * settings.weight)
                 .friction(0.65)
                 .restitution(0.25),
             handle,
@@ -173,6 +235,7 @@ impl Sandbox {
         self.balls.push(Ball {
             handle,
             radius,
+            weight: settings.weight,
             age: 0,
             spent: false,
         });
@@ -264,11 +327,21 @@ impl Sandbox {
                 continue;
             }
             if let Some(hit) = self.grid.contact(p, p + velocity * DT, r) {
-                let center = hit + velocity.normalize_or_zero() * r;
-                let broken = self.break_at(center, (1.45 * r + 0.85).min(8.8), velocity * 0.155);
+                let direction = velocity.normalize_or_zero();
+                let center = hit + direction * r;
+                // A bounded game response. Speed and mass affect both the
+                // visible fracture and the motion the pieces inherit.
+                let speed = (velocity.length() / BASE_SPEED).clamp(0.2, 2.);
+                let weight = ball.weight;
+                let response =
+                    (1. + (speed - 1.) * 0.37 + (weight.sqrt() - 1.) * 0.48).clamp(0.45, 1.8);
+                let radius = ((1.45 * r + 0.85) * response).clamp(1., 12.);
+                let impulse = direction * (18. * response);
+                let broken = self.break_at(center, radius, impulse);
                 if broken {
                     let body = &mut self.bodies[handle];
-                    body.set_linvel(na_vec(velocity * 0.29), true);
+                    body.set_translation(na_vec(hit), true);
+                    body.set_linvel(na_vec(direction * (34. * response)), true);
                     body.set_linear_damping(0.38);
                     self.balls[i].spent = true;
                 }
@@ -301,7 +374,7 @@ impl Sandbox {
             let ball = &mut self.balls[i];
             ball.age += 1;
             if ball.age > 90 * 14
-                || self.bodies[ball.handle].translation().norm_squared() > 450. * 450.
+                || self.bodies[ball.handle].translation().norm_squared() > 2700. * 2700.
             {
                 let dropped = self.balls.remove(i);
                 self.remove_body(dropped.handle);
@@ -402,6 +475,51 @@ pub fn smoke() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn camera_launch_starts_within_a_radius_of_the_lens_clearance() {
+        let mut sim = Sandbox::new(Scene::Wall);
+        let eye = vec3(0., 25., 550.);
+        let sphere = Sphere::default();
+        sim.from_view(eye, -Vec3::Z, sphere);
+        sim.for_balls(|pos, r| assert!((pos.distance(eye) - r - 0.8).abs() < 0.001));
+        sim.advance();
+        assert_eq!(sim.stats.bodies, 1);
+        assert_eq!(sim.stats.broken, 0);
+        for _ in 0..170 {
+            sim.advance()
+        }
+        assert!(sim.stats.broken > 0);
+    }
+    #[test]
+    fn speed_and_mass_are_independent_and_change_the_outcome() {
+        let run = |speed, weight| {
+            let mut sim = Sandbox::new(Scene::Wall);
+            sim.from_view(
+                vec3(0., 15., 32.),
+                -Vec3::Z,
+                Sphere {
+                    speed,
+                    weight,
+                    ..Sphere::default()
+                },
+            );
+            sim.advance();
+            let body = &sim.bodies[sim.balls[0].handle];
+            let result = (body.linvel().norm(), body.mass());
+            for _ in 0..45 {
+                sim.advance()
+            }
+            sim.validate();
+            (result.0, result.1, sim.stats.broken)
+        };
+        let slow = run(0.5, 1.);
+        let fast = run(1.5, 1.);
+        let heavy = run(0.5, 3.);
+        assert!(fast.0 > slow.0 * 2.9 && fast.1 == slow.1);
+        assert!(heavy.1 > slow.1 * 2.9 && (heavy.0 - slow.0).abs() < 0.1);
+        assert!(fast.2 > slow.2 && heavy.2 > slow.2);
+    }
 
     #[test]
     fn hit_separates_blocks_then_falls() {
