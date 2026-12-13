@@ -1,0 +1,448 @@
+//! Native OpenGL renderer, shared across Apple and Windows desktop builds.
+//! Anchored masonry is uploaded once per fracture, not once per frame.
+use crate::camera::Orbit;
+use glam::{vec3, Mat4, Quat, Vec3};
+use miniquad::*;
+use physics_destruction_sim::{grid::noise, sim::Sandbox};
+use std::io::{BufWriter, Write};
+
+const SHADOW: u32 = 2048;
+const VERTEX: &str = include_str!("shaders/block.vert");
+const FRAGMENT: &str = include_str!("shaders/block.frag");
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Vertex {
+    point: [f32; 3],
+    normal: [f32; 3],
+    uv: [f32; 2],
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Instance {
+    placement: [f32; 4],
+    size: [f32; 4],
+    rotation: [f32; 4],
+}
+
+impl Instance {
+    fn new(center: Vec3, size: Vec3, rotation: Quat, kind: f32, shade: f32) -> Self {
+        Self {
+            placement: center.extend(kind).to_array(),
+            size: size.extend(shade).to_array(),
+            rotation: rotation.to_array(),
+        }
+    }
+}
+
+fn cube() -> (Vec<Vertex>, Vec<u16>) {
+    let mut v = vec![];
+    let mut idx = vec![];
+    for (u, w) in [
+        (Vec3::X, Vec3::Y),
+        (-Vec3::X, Vec3::Y),
+        (Vec3::Y, Vec3::Z),
+        (-Vec3::Y, Vec3::Z),
+        (Vec3::Z, Vec3::X),
+        (-Vec3::Z, Vec3::X),
+    ] {
+        let n = u.cross(w);
+        let base = v.len() as u16;
+        for [x, y] in [[0., 0.], [1., 0.], [1., 1.], [0., 1.]] {
+            let p = 0.5 * n + (x - 0.5) * u + (y - 0.5) * w;
+            v.push(Vertex {
+                point: p.to_array(),
+                normal: n.to_array(),
+                uv: [x, y],
+            });
+        }
+        idx.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    (v, idx)
+}
+
+fn sphere() -> (Vec<Vertex>, Vec<u16>) {
+    const BANDS: u16 = 20;
+    const SLICES: u16 = 32;
+    let mut vertices = vec![];
+    let mut idx = vec![];
+    for i in 0..=BANDS {
+        let (s, c) = (std::f32::consts::PI * i as f32 / BANDS as f32).sin_cos();
+        for j in 0..SLICES {
+            let (sz, cx) = (std::f32::consts::TAU * j as f32 / SLICES as f32).sin_cos();
+            let n = vec3(cx * s, c, sz * s);
+            vertices.push(Vertex {
+                point: (n * 0.5).to_array(),
+                normal: n.to_array(),
+                uv: [0., 0.],
+            });
+            if i < BANDS {
+                let a = i * SLICES + j;
+                let b = i * SLICES + (j + 1) % SLICES;
+                idx.extend([a, b, b + SLICES, a, b + SLICES, a + SLICES]);
+            }
+        }
+    }
+    (vertices, idx)
+}
+
+struct Batch {
+    instances: Vec<Instance>,
+    capacity: usize,
+    elements: i32,
+    bindings: Bindings,
+    depth: Bindings,
+}
+
+impl Batch {
+    fn new(ctx: &mut Context, shape: (Vec<Vertex>, Vec<u16>), shadow: TextureId) -> Self {
+        let (v, i) = shape;
+        let mesh = ctx.new_buffer(
+            BufferType::VertexBuffer,
+            BufferUsage::Immutable,
+            BufferSource::slice(&v),
+        );
+        let index = ctx.new_buffer(
+            BufferType::IndexBuffer,
+            BufferUsage::Immutable,
+            BufferSource::slice(&i),
+        );
+        let stream = ctx.new_buffer(
+            BufferType::VertexBuffer,
+            BufferUsage::Stream,
+            BufferSource::empty::<Instance>(1),
+        );
+        let depth = Bindings {
+            vertex_buffers: vec![mesh, stream],
+            index_buffer: index,
+            images: vec![],
+        };
+        let mut bindings = depth.clone();
+        bindings.images.push(shadow);
+        Self {
+            instances: vec![],
+            capacity: 1,
+            elements: i.len() as i32,
+            bindings,
+            depth,
+        }
+    }
+
+    fn upload(&mut self, ctx: &mut Context) {
+        if self.instances.is_empty() {
+            return;
+        }
+        if self.instances.len() > self.capacity {
+            ctx.delete_buffer(self.bindings.vertex_buffers[1]);
+            self.capacity = self.instances.len().next_power_of_two();
+            let v = ctx.new_buffer(
+                BufferType::VertexBuffer,
+                BufferUsage::Stream,
+                BufferSource::empty::<Instance>(self.capacity),
+            );
+            self.bindings.vertex_buffers[1] = v;
+            self.depth.vertex_buffers[1] = v;
+        }
+        ctx.buffer_update(
+            self.bindings.vertex_buffers[1],
+            BufferSource::slice(&self.instances),
+        );
+    }
+
+    fn draw(&self, ctx: &mut Context, depth_only: bool) {
+        if !self.instances.is_empty() {
+            ctx.apply_bindings(if depth_only {
+                &self.depth
+            } else {
+                &self.bindings
+            });
+            ctx.draw(0, self.elements, self.instances.len() as i32);
+        }
+    }
+}
+
+fn make_pipeline(ctx: &mut Context, shadow: bool) -> Pipeline {
+    let mut uniforms = vec![UniformDesc::new("ViewProj", UniformType::Mat4)];
+    let mut images = Vec::new();
+    if !shadow {
+        uniforms.push(UniformDesc::new("LightProj", UniformType::Mat4));
+        uniforms.push(UniformDesc::new("Eye", UniformType::Float4));
+        uniforms.push(UniformDesc::new("Lot", UniformType::Float4));
+        uniforms.push(UniformDesc::new("Sun", UniformType::Float4));
+        images.push("SunDepth".to_owned());
+    }
+    let shader = ctx
+        .new_shader(
+            ShaderSource::Glsl {
+                vertex: VERTEX,
+                fragment: if shadow {
+                    "#version 150\nout vec4 color; void main(){color=vec4(1.);}"
+                } else {
+                    FRAGMENT
+                },
+            },
+            ShaderMeta {
+                uniforms: UniformBlockLayout { uniforms },
+                images,
+            },
+        )
+        .expect("desktop block shaders");
+    ctx.new_pipeline(
+        &[
+            BufferLayout {
+                stride: std::mem::size_of::<Vertex>() as i32,
+                ..Default::default()
+            },
+            BufferLayout {
+                step_func: VertexStep::PerInstance,
+                stride: std::mem::size_of::<Instance>() as i32,
+                ..Default::default()
+            },
+        ],
+        &[
+            VertexAttribute::new("Position", VertexFormat::Float3),
+            VertexAttribute::new("Normal", VertexFormat::Float3),
+            VertexAttribute::new("Face", VertexFormat::Float2),
+            VertexAttribute::with_buffer("Placement", VertexFormat::Float4, 1),
+            VertexAttribute::with_buffer("Size", VertexFormat::Float4, 1),
+            VertexAttribute::with_buffer("Rotation", VertexFormat::Float4, 1),
+        ],
+        shader,
+        PipelineParams {
+            depth_write: true,
+            depth_test: Comparison::LessOrEqual,
+            cull_face: if shadow {
+                CullFace::Front
+            } else {
+                CullFace::Back
+            },
+            ..Default::default()
+        },
+    )
+}
+
+#[repr(C)]
+struct Uniforms {
+    view_proj: [f32; 16],
+    light_proj: [f32; 16],
+    eye: [f32; 4],
+    lot: [f32; 4],
+    sun: [f32; 4],
+}
+
+pub struct Renderer {
+    ground: Batch,
+    static_blocks: Batch,
+    chunks: Batch,
+    balls: Batch,
+    shadow_pass: RenderPass,
+    shadow_pipe: Pipeline,
+    scene_pipe: Pipeline,
+    cached: Option<(usize, usize)>,
+    old_tick: u64,
+    old_active: usize,
+    old_launches: usize,
+}
+
+impl Renderer {
+    pub fn new(ctx: &mut Context) -> Self {
+        let info = ctx.info();
+        println!("Graphics: {}", info.gl_version_string);
+        assert!(
+            info.features.instancing,
+            "An OpenGL driver with instancing is required."
+        );
+        let shadow_pipe = make_pipeline(ctx, true);
+        let scene_pipe = make_pipeline(ctx, false);
+        let params = TextureParams {
+            width: SHADOW,
+            height: SHADOW,
+            min_filter: FilterMode::Nearest,
+            mag_filter: FilterMode::Nearest,
+            ..Default::default()
+        };
+        let dummy = ctx.new_render_texture(params);
+        let shadow = ctx.new_render_texture(TextureParams {
+            format: TextureFormat::Depth,
+            ..params
+        });
+        let shadow_pass = ctx.new_render_pass(dummy, Some(shadow));
+        let mut ground = Batch::new(ctx, cube(), shadow);
+        ground.instances.push(Instance::new(
+            vec3(0., -0.5, 0.),
+            vec3(3000., 1., 3000.),
+            Quat::IDENTITY,
+            0.,
+            1.,
+        ));
+        ground.upload(ctx);
+        Self {
+            ground,
+            static_blocks: Batch::new(ctx, cube(), shadow),
+            chunks: Batch::new(ctx, cube(), shadow),
+            balls: Batch::new(ctx, sphere(), shadow),
+            shadow_pass,
+            shadow_pipe,
+            scene_pipe,
+            cached: None,
+            old_tick: 0,
+            old_active: 0,
+            old_launches: 0,
+        }
+    }
+
+    pub fn invalidate(&mut self) {
+        self.cached = None;
+    }
+
+    fn anchored(&mut self, ctx: &mut Context, sim: &Sandbox) {
+        let out = &mut self.static_blocks.instances;
+        out.clear();
+        sim.grid.for_surface(|p, kind, neighbors| {
+            let shade = 0.995 + 0.09 * (noise((p.x + p.y * 911 + p.z * 17_471) as u32) - 0.5)
+                - (neighbors as f32 - 4.) * 0.012;
+            out.push(Instance::new(
+                sim.grid.origin + p.as_vec3() + 0.5,
+                Vec3::ONE,
+                Quat::IDENTITY,
+                kind as f32,
+                shade,
+            ));
+        });
+        self.static_blocks.upload(ctx);
+    }
+
+    fn moving(&mut self, ctx: &mut Context, sim: &Sandbox) {
+        let pieces = &mut self.chunks.instances;
+        pieces.clear();
+        sim.for_rubble(|block, center, rotation| {
+            let offset = block.size.as_vec3() * 0.5;
+            for y in 0..block.size.y {
+                for z in 0..block.size.z {
+                    for x in 0..block.size.x {
+                        if x > 0
+                            && x < block.size.x - 1
+                            && y > 0
+                            && y < block.size.y - 1
+                            && z > 0
+                            && z < block.size.z - 1
+                        {
+                            continue;
+                        }
+                        let local = vec3(x as f32, y as f32, z as f32) + 0.5 - offset;
+                        let shade = 0.92 + noise(pieces.len() as u32) * 0.12;
+                        pieces.push(Instance::new(
+                            center + rotation * local,
+                            Vec3::splat(0.988),
+                            rotation,
+                            3.,
+                            shade,
+                        ));
+                    }
+                }
+            }
+        });
+        self.chunks.upload(ctx);
+        self.balls.instances.clear();
+        sim.for_balls(|center, radius| {
+            self.balls.instances.push(Instance::new(
+                center,
+                Vec3::splat(radius * 2.),
+                Quat::IDENTITY,
+                4.,
+                1.,
+            ))
+        });
+        self.balls.upload(ctx);
+    }
+
+    pub fn draw(&mut self, ctx: &mut Context, sim: &Sandbox, camera: &Orbit, aspect: f32) {
+        let key = (sim.stats.total, sim.stats.broken);
+        let rebuild = self.cached != Some(key);
+        if rebuild {
+            self.anchored(ctx, sim);
+            self.cached = Some(key);
+        }
+        let changed = rebuild
+            || (self.old_tick != sim.stats.ticks && (self.old_active + sim.stats.active > 0))
+            || self.old_launches != sim.stats.launches
+            || self.old_active != sim.stats.active;
+        self.old_tick = sim.stats.ticks;
+        self.old_active = sim.stats.active;
+        self.old_launches = sim.stats.launches;
+
+        let dim = sim.grid.dim.as_vec3();
+        let reach = dim.length() * 0.74 + 13.;
+        let focus = vec3(0., dim.y * 0.37, 0.);
+        let sun = vec3(-0.55, 0.88, 0.56).normalize();
+        let light = Mat4::orthographic_rh_gl(-reach, reach, -reach, reach, 1., reach * 4.)
+            * Mat4::look_at_rh(focus + sun * (2. * reach), focus, Vec3::Y);
+        if changed {
+            self.moving(ctx, sim);
+            ctx.begin_pass(
+                Some(self.shadow_pass),
+                PassAction::clear_color(1., 1., 1., 1.),
+            );
+            ctx.apply_pipeline(&self.shadow_pipe);
+            ctx.apply_uniforms(UniformsSource::table(&light.to_cols_array()));
+            self.static_blocks.draw(ctx, true);
+            self.chunks.draw(ctx, true);
+            self.balls.draw(ctx, true);
+            ctx.end_render_pass();
+        }
+        ctx.begin_default_pass(PassAction::clear_color(0.792, 0.827, 0.841, 1.));
+        ctx.apply_pipeline(&self.scene_pipe);
+        let u = Uniforms {
+            view_proj: camera.view_proj(aspect).to_cols_array(),
+            light_proj: light.to_cols_array(),
+            eye: camera.eye().extend(1.).to_array(),
+            lot: [
+                dim.x * 0.5,
+                dim.z * 0.5,
+                camera.distance.max(dim.length() * 0.68),
+                1.,
+            ],
+            sun: sun.extend(0.).to_array(),
+        };
+        ctx.apply_uniforms(UniformsSource::table(&u));
+        self.static_blocks.draw(ctx, false);
+        self.chunks.draw(ctx, false);
+        self.balls.draw(ctx, false);
+        self.ground.draw(ctx, false);
+        ctx.end_render_pass();
+    }
+}
+
+pub fn capture(path: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let (w, h) = window::screen_size();
+    let (w, h) = (w as usize, h as usize);
+    let mut image = vec![0u8; w * h * 4];
+    // SAFETY: desktop OpenGL context on the draw thread, before swap. RGBA8
+    // rows are a multiple of GL's default pack alignment and the allocation
+    // above holds exactly w*h pixels. No PBO is bound by this renderer.
+    unsafe {
+        gl::glReadPixels(
+            0,
+            0,
+            w as i32,
+            h as i32,
+            gl::GL_RGBA,
+            gl::GL_UNSIGNED_BYTE,
+            image.as_mut_ptr().cast(),
+        );
+    }
+    let mut out = BufWriter::new(std::fs::File::create(path)?);
+    let mut enc = png::Encoder::new(&mut out, w as u32, h as u32);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut writer = enc.write_header()?;
+    for y in 0..h / 2 {
+        let (a, b) = image.split_at_mut((h - 1 - y) * w * 4);
+        a[y * w * 4..(y + 1) * w * 4].swap_with_slice(&mut b[..w * 4]);
+    }
+    writer.write_image_data(&image)?;
+    writer.finish()?;
+    out.flush()?;
+    Ok(())
+}

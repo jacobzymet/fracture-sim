@@ -1,0 +1,116 @@
+name: Desktop builds
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUSTUP_TOOLCHAIN: "1.100.1"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  package:
+    name: Package · ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Windows x64
+            runner: windows-2025
+            host: x86_64-pc-windows-msvc
+          - platform: macOS Apple Silicon
+            runner: macos-26
+            host: aarch64-apple-darwin
+          - platform: macOS Intel
+            runner: macos-26-intel
+            host: x86_64-apple-darwin
+    env:
+      EXPECTED_HOST: ${{ matrix.host }}
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: rustup toolchain install ${{ env.RUSTUP_TOOLCHAIN }} --profile minimal --no-self-update
+      - name: Test packaging
+        run: python -m unittest discover -s scripts
+      - name: Test application
+        run: cargo test --locked --release --all-targets --target ${{ matrix.host }}
+      - name: Build, extract and smoke-test the archive
+        run: python scripts/package.py
+      - name: Upload portable archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/*.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Probe the packaged app on the runner's display
+        id: display
+        continue-on-error: true
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          python -m pip install --only-binary=:all: --require-hashes -r scripts/render-requirements.txt
+          python scripts/check_render.py
+      - name: Report native graphics separately
+        shell: bash
+        run: |
+          if [[ "${{ steps.display.outcome }}" == success ]]; then
+            echo "**Native graphics:** rendered and checked a frame on the runner." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::Native rendering unverified; check the display probe log. Hosted VMs may lack OpenGL."
+            echo "**Native graphics:** unverified. Check the display probe log before distributing." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload verified native frame
+        if: steps.display.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: preview-*.png
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
+  render:
+    name: Render · Linux software OpenGL
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install ${{ env.RUSTUP_TOOLCHAIN }} --profile minimal --no-self-update
+      - name: Install software OpenGL and virtual display
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xauth libgl1-mesa-dri libgl-dev libx11-dev libxi-dev libxcursor1 python3-pil glslang-tools
+      - name: Compile and link block shaders against desktop GLSL
+        run: glslangValidator -l src/shaders/block.vert src/shaders/block.frag
+      - name: Draw and validate a frame through the real app
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          cargo build --locked --release
+          timeout 120s xvfb-run -a -s "-screen 0 1920x1080x24" /usr/bin/python3 scripts/check_render.py target/release/physics-destruction-sim
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: preview-linux.png
+          archive: false
+          if-no-files-found: error
+          retention-days: 14

@@ -1,0 +1,32 @@
+#version 150
+in vec3 Position;
+in vec3 Normal;
+in vec2 Face;
+in vec4 Placement;
+in vec4 Size;
+in vec4 Rotation;
+
+uniform mat4 ViewProj;
+uniform mat4 LightProj;
+
+out vec3 world;
+out vec3 normal;
+out vec2 uv;
+out vec4 sunClip;
+flat out float kind;
+flat out float shade;
+
+vec3 rotate(vec3 p) {
+    vec3 crossed = 2.0 * cross(Rotation.xyz, p);
+    return p + Rotation.w * crossed + cross(Rotation.xyz, crossed);
+}
+
+void main() {
+    world = Placement.xyz + rotate(Position * Size.xyz);
+    normal = rotate(Normal);
+    uv = Face;
+    kind = Placement.w;
+    shade = Size.w;
+    gl_Position = ViewProj * vec4(world, 1.0);
+    sunClip = LightProj * vec4(world, 1.0);
+}
