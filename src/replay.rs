@@ -33,6 +33,7 @@ impl Frame {
     fn can_interpolate(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.fixed, &other.fixed)
             && self.stats.splits == other.stats.splits
+            && self.stats.carried == other.stats.carried
             && self.stats.launches == other.stats.launches
             && self.balls.len() == other.balls.len()
             && self.pieces.len() == other.pieces.len()
@@ -111,14 +112,14 @@ impl Reel {
         if !force
             && !changed
             && elapsed != 1
-            && game.stats.active > 0
+            && game.stats.moving()
             && !elapsed.is_multiple_of(STRIDE)
         {
             return;
         }
         let cached = (!changed).then(|| Rc::clone(&prev.fixed));
         self.store(game, cached, changed);
-        if game.stats.active == 0 || elapsed >= LAST_TICK {
+        if !game.stats.moving() || elapsed >= LAST_TICK {
             self.stopped = true;
         }
     }
@@ -157,7 +158,11 @@ impl Reel {
     pub fn live_sample(&self, stats: Stats) -> Option<Sample<'_>> {
         self.frames
             .last()
-            .filter(|f| f.stats.ticks == stats.ticks && f.stats.launches == stats.launches)
+            .filter(|f| {
+                f.stats.ticks == stats.ticks
+                    && f.stats.launches == stats.launches
+                    && f.stats.broken == stats.broken
+            })
             .map(Sample::still)
     }
     pub fn sample(&self, position: f32) -> Sample<'_> {
@@ -320,6 +325,50 @@ mod tests {
         reel.begin(&game, None);
         assert!(Rc::ptr_eq(&previous, &reel.frames[0].fixed));
         assert!(reel.bytes >= Reel::RESERVED + previous.len() * size_of::<Instance>());
+    }
+
+    #[test]
+    fn replay_seeking_reconstructs_the_exact_overflow_history() {
+        use physics_destruction_sim::sim::Detail;
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        fn signature(game: &Sandbox, stats: Stats) -> u64 {
+            let mut hash = DefaultHasher::new();
+            let mut count = 0;
+            game.for_carried(stats, 0., |block, p, q| {
+                block.min.hash(&mut hash);
+                block.size.hash(&mut hash);
+                p.to_array().map(f32::to_bits).hash(&mut hash);
+                q.to_array().map(f32::to_bits).hash(&mut hash);
+                count += 1;
+            });
+            assert_eq!(count, stats.carried);
+            hash.finish()
+        }
+        let mut game = Sandbox::with_detail(Scene::Wall, Detail::Fine);
+        let mut reel = Reel::default();
+        reel.begin(&game, None);
+        let mut recorded = Vec::new();
+        for step in 0..140 {
+            if step % 6 == 0 && step < 120 {
+                game.example_launch();
+            }
+            game.advance();
+            reel.record(&game, false);
+            if step % 3 == 2 {
+                recorded.push((game.stats.ticks, signature(&game, game.stats)));
+            }
+        }
+        assert!(game.stats.carried > 0);
+        for (tick, hash) in recorded.into_iter().rev() {
+            let snapshot = reel.sample(tick as f32 * DT).frame;
+            assert_eq!(snapshot.stats.ticks, tick);
+            assert_eq!(signature(&game, snapshot.stats), hash);
+            assert_eq!(
+                snapshot.pieces.len() + snapshot.balls.len(),
+                snapshot.stats.bodies
+            );
+        }
+        assert!(reel.bytes <= MAX_BYTES);
     }
 
     #[test]

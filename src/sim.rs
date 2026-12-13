@@ -1,6 +1,7 @@
 //! Fixed-step game dynamics. Rapier handles arbitrary orientations, contact,
 //! friction, piles, sleeping and continuous collision detection on spheres.
 //! Only the anchored lattice participates in the bond rule in grid.rs.
+mod carried;
 use crate::grid::{noise, BlockBox, Grid, Scene};
 use glam::{vec3, Quat, Vec3};
 use rapier3d::prelude::*;
@@ -43,7 +44,9 @@ impl Sphere {
     }
 }
 const MAX_BALLS: usize = 14;
-const MAX_RUBBLE: usize = 1800;
+// Spend collision work on the largest moving groups. Further fragments
+// continue in the persistent visual layer instead of being deleted.
+const MAX_RUBBLE: usize = 1024;
 
 fn na_vec(v: Vec3) -> Vector<f32> {
     Vector::new(v.x, v.y, v.z)
@@ -73,7 +76,8 @@ pub struct Stats {
     pub total: usize,
     pub broken: usize,
     pub unsupported: usize,
-    pub retired: usize,
+    pub carried: usize,
+    pub moving_until: u64,
     /// Secondary splits after actual rigid-body contacts. Does not count
     /// cells twice: each child owns a subset of its parent's cells.
     pub splits: usize,
@@ -81,6 +85,12 @@ pub struct Stats {
     pub active: usize,
     pub bodies: usize,
     pub ticks: u64,
+}
+
+impl Stats {
+    pub fn moving(self) -> bool {
+        self.active != 0 || self.ticks < self.moving_until
+    }
 }
 
 /// Cell detail changes the lattice resolution, never the outside dimensions.
@@ -124,6 +134,7 @@ pub struct Sandbox {
     anchored: Vec<Option<ColliderHandle>>,
     balls: Vec<Ball>,
     rubble: Vec<Rubble>,
+    carried: Vec<carried::Carried>,
 }
 
 impl Sandbox {
@@ -171,6 +182,7 @@ impl Sandbox {
             anchored: vec![None; groups],
             balls: Vec::new(),
             rubble: Vec::new(),
+            carried: Vec::new(),
         };
         sim.colliders.insert(
             ColliderBuilder::halfspace(Vector::y_axis())
@@ -296,7 +308,14 @@ impl Sandbox {
         self.refresh_counts();
     }
 
-    fn release(&mut self, block: BlockBox, contact: Vec3, impulse: Vec3, immediate: bool) {
+    fn release(
+        &mut self,
+        block: BlockBox,
+        contact: Vec3,
+        impulse: Vec3,
+        immediate: bool,
+        rigid: bool,
+    ) {
         let center = block.center(self.grid.origin) * self.detail.cell_size();
         let seed = (self.stats.broken as u32).wrapping_add(self.rubble.len() as u32);
         let random = vec3(noise(seed + 91), noise(seed + 315), noise(seed + 107)) * 2. - 1.;
@@ -308,9 +327,18 @@ impl Sandbox {
                 random * (7. / mass_scale),
             )
         } else {
-            // Unsupported pieces start almost at rest; gravity drives the failure.
-            (random * 0.32, random * (0.38 / mass_scale))
+            // Give the loosened group a common lean, more visible at the
+            // top. Differences between pieces let it open as it descends.
+            let lift = (center.y / self.dimensions().y).clamp(0., 1.);
+            (
+                random * 0.32 + impulse * (0.6 + 6.5 * lift),
+                random * (0.38 / mass_scale) + Vec3::Y.cross(impulse) * 0.17,
+            )
         };
+        if !rigid {
+            self.carry(block, center, Quat::IDENTITY, linear, false);
+            return;
+        }
         self.insert_piece(
             block,
             Isometry::translation(center.x, center.y, center.z),
@@ -442,25 +470,33 @@ impl Sandbox {
         for group in cut.changed {
             self.rebuild_anchored(group);
         }
-        for b in cut.hit {
-            self.stats.broken += b.count();
-            self.release(b, center, impulse, true);
+        let count = cut.hit.len() + cut.dropped.len();
+        let slots = self.make_room(count);
+        let mut pending: Vec<_> = cut
+            .hit
+            .into_iter()
+            .map(|b| (b, true))
+            .chain(cut.dropped.into_iter().map(|b| (b, false)))
+            .collect();
+        if pending.len() > slots {
+            // Keep substantial panels in contact simulation. Every other
+            // box retains its original geometry and still moves and lands.
+            pending.select_nth_unstable_by_key(slots, |(b, _)| std::cmp::Reverse(b.count()));
         }
-        for b in cut.dropped {
-            self.stats.unsupported += b.count();
-            self.release(b, center, Vec3::ZERO, false);
-        }
-        // Prefer retiring already-sleeping debris over taking moving chunks
-        // out of a collapse. Never retire any of the anchored structure.
-        if self.rubble.len() > MAX_RUBBLE {
-            let excess = self.rubble.len() - MAX_RUBBLE;
-            self.rubble
-                .sort_by_key(|r| !self.bodies[r.handle].is_sleeping());
-            let expired: Vec<_> = self.rubble.drain(..excess).collect();
-            for r in expired {
-                self.stats.retired += r.group.count();
-                self.remove_body(r.handle);
+        let lean = cut.lean.clamp_length_max(1.);
+        for (i, (b, direct)) in pending.into_iter().enumerate() {
+            if direct {
+                self.stats.broken += b.count();
+            } else {
+                self.stats.unsupported += b.count();
             }
+            self.release(
+                b,
+                center,
+                if direct { impulse } else { lean },
+                direct,
+                i < slots,
+            );
         }
         true
     }
@@ -543,7 +579,13 @@ impl Sandbox {
         self.stats.active = self.bodies.iter().filter(|(_, b)| !b.is_sleeping()).count();
     }
 
+    /// Every detached box, including those outside the contact budget.
     pub fn for_rubble(&self, mut f: impl FnMut(BlockBox, Vec3, Quat)) {
+        self.for_rigid(&mut f);
+        self.for_carried(self.stats, 0., f);
+    }
+
+    pub fn for_rigid(&self, mut f: impl FnMut(BlockBox, Vec3, Quat)) {
         for part in &self.rubble {
             let body = &self.bodies[part.handle];
             let q = body.rotation().quaternion();
@@ -565,15 +607,15 @@ impl Sandbox {
     }
 
     pub fn validate(&self) {
-        let detached: usize = self.rubble.iter().map(|r| r.group.count()).sum();
-        assert_eq!(
-            self.grid.count() + detached + self.stats.retired,
-            self.stats.total
-        );
-        assert_eq!(
-            self.stats.broken + self.stats.unsupported,
-            detached + self.stats.retired
-        );
+        let mut detached = 0;
+        self.for_rubble(|b, p, q| {
+            detached += b.count();
+            assert!(p.is_finite() && q.is_finite());
+        });
+        assert_eq!(self.grid.count() + detached, self.stats.total);
+        assert_eq!(self.stats.broken + self.stats.unsupported, detached);
+        assert_eq!(self.stats.carried, self.carried.len());
+        assert!(self.rubble.len() <= MAX_RUBBLE);
         assert_eq!(self.rubble.len() + self.balls.len(), self.bodies.len());
         for (_, body) in self.bodies.iter() {
             assert!(body.translation().iter().all(|f| f.is_finite()));
@@ -783,7 +825,7 @@ mod tests {
             sim.advance();
         }
         assert!(sim.stats.unsupported * 10 > sim.stats.total * 9);
-        assert_eq!(sim.stats.retired, 0);
+        assert_eq!(sim.stats.carried, 0);
         sim.validate();
     }
 

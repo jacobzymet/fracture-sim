@@ -3,6 +3,7 @@
 use glam::{ivec3, vec3, IVec3, Vec3};
 use std::collections::VecDeque;
 
+mod balance;
 mod presets;
 mod updates;
 pub use presets::Scene;
@@ -32,6 +33,8 @@ pub struct Grid {
     pub origin: Vec3,
     cells: Vec<u8>,
     lots: Vec<Lot>,
+    courses: Vec<balance::Course>,
+    sections: usize,
     cache: Option<Box<updates::Cache>>,
     // Maximum number of sideways bond transfers on a path to the base.
     span: u8,
@@ -42,6 +45,7 @@ pub struct Fracture {
     pub hit: Vec<BlockBox>,
     pub dropped: Vec<BlockBox>,
     pub(crate) changed: Vec<usize>,
+    pub(crate) lean: Vec3,
 }
 
 // Separate grids are valid only across a permanent gap, never through a
@@ -80,6 +84,7 @@ impl Grid {
     pub(crate) fn refined(self) -> Self {
         let dim = self.dim;
         let mut fine = Self::new(dim * 2, self.span.saturating_mul(2).saturating_add(1));
+        fine.sections = self.sections;
         let width = dim.x as usize;
         let next = width * 2;
         let level = next * (dim.z * 2) as usize;
@@ -156,11 +161,15 @@ impl Grid {
         self.lots.len().max(1)
     }
 
-    pub(crate) fn collision_group(&self, index: usize) -> Vec<BlockBox> {
+    pub(crate) fn collision_group(&mut self, index: usize) -> Vec<BlockBox> {
         if self.lots.is_empty() {
-            self.anchored_boxes()
+            let blocks = self.anchored_boxes();
+            self.remember_courses(&blocks, IVec3::ZERO);
+            blocks
         } else {
-            self.lots[index].collision.clone()
+            let lot = &mut self.lots[index];
+            lot.grid.remember_courses(&lot.collision, lot.base);
+            lot.collision.clone()
         }
     }
 
@@ -172,6 +181,8 @@ impl Grid {
             cells: vec![0; (dim.x * dim.y * dim.z) as usize],
             span,
             lots: Vec::new(),
+            courses: Vec::new(),
+            sections: 1,
             cache: None,
         }
     }
@@ -269,6 +280,16 @@ impl Grid {
         }
         dist
     }
+    fn lose_unreachable(&mut self) -> Vec<(usize, u8)> {
+        self.support_field()
+            .into_iter()
+            .zip(&mut self.cells)
+            .enumerate()
+            .filter(|(_, (cost, v))| *cost == u8::MAX && **v != 0)
+            .map(|(i, (_, v))| (i, std::mem::take(v)))
+            .collect()
+    }
+    #[cfg(test)]
     fn detach_unsupported(&mut self) -> Vec<u8> {
         let mut dist = self.support_field();
         for (cost, kind) in dist.iter_mut().zip(&mut self.cells) {
@@ -324,6 +345,7 @@ impl Grid {
             }
             lot.rebuild();
             out.changed.push(i);
+            out.lean += cut.lean;
             out.hit.extend(shift(cut.hit, lot.base));
             out.dropped.extend(shift(cut.dropped, lot.base));
         }
@@ -335,6 +357,9 @@ impl Grid {
     }
 
     fn fracture_local(&mut self, center: Vec3, radius: f32, base: IVec3, world: IVec3) -> Fracture {
+        if self.courses.is_empty() {
+            self.remember_courses(&self.anchored_boxes(), IVec3::ZERO);
+        }
         let mut cut = Vec::new();
         let local = center - self.origin;
         let min = (local - radius - 1.).floor().as_ivec3().max(IVec3::ZERO);
@@ -365,23 +390,40 @@ impl Grid {
         }
         let edge = ((cut.len() as f32 / 108.).cbrt().ceil() as i32).clamp(1, 10);
         let panel = |n: usize| ((n as f32 / 128.).cbrt().ceil() as i32).clamp(3, 44);
-        let dropped = if let Some(mut cache) = self.cache.take() {
-            let lost = cache.repair(self, &cut);
-            cache.update_mesh(self, &cut, &lost);
-            self.cache = Some(cache);
-            self.fragments(&lost, panel(lost.len()), false)
+        let mut cache = self.cache.take();
+        let mut lost = if let Some(c) = &mut cache {
+            c.repair(self, &cut)
         } else {
-            let lost = self.detach_unsupported();
-            let n = lost.iter().filter(|&&v| v != 0).count();
-            if n == 0 {
-                Vec::new()
-            } else {
-                self.partition(lost, panel(n), false)
-            }
+            self.lose_unreachable()
         };
+        // Reachability alone can keep a broad shape hanging from one last
+        // bond. Release that section, not its undamaged neighbor. A gallery
+        // crossing a section boundary may also lose an incoming path.
+        let (mut extra, lean) = self.release_overhangs(&cut);
+        if !extra.is_empty() {
+            if self.sections > 1 {
+                if let Some(c) = &mut cache {
+                    lost.append(&mut c.repair(self, &extra));
+                } else {
+                    lost.append(&mut self.lose_unreachable());
+                }
+            } else if let Some(c) = &mut cache {
+                // No remaining path runs downward through the removed top.
+                for &(i, _) in &extra {
+                    c.cost[i] = u8::MAX;
+                }
+            }
+            lost.append(&mut extra);
+        }
+        if let Some(c) = &mut cache {
+            c.update_mesh(self, &cut, &lost);
+        }
+        self.cache = cache;
+        let dropped = self.fragments(&lost, panel(lost.len()), false);
         Fracture {
             hit: self.fragments(&cut, edge, true),
             dropped,
+            lean,
             changed: vec![0],
         }
     }

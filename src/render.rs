@@ -283,19 +283,26 @@ pub fn fixed_instances(sim: &Sandbox) -> Vec<Instance> {
     }
     out
 }
+fn fragment(
+    sim: &Sandbox,
+    block: physics_destruction_sim::grid::BlockBox,
+    center: Vec3,
+    rotation: Quat,
+) -> Instance {
+    let seed = block.min.x + 911 * block.min.y + 17_471 * block.min.z;
+    let tint = (0.955 + noise(seed as u32) * 0.05) * if block.material == 2 { 0.81 } else { 1. };
+    Instance::new(
+        center,
+        (block.size.as_vec3() - 0.02) * sim.detail.cell_size(),
+        rotation,
+        if block.material == 5 { 5. } else { 3. },
+        tint,
+    )
+}
 pub fn moving_instances(sim: &Sandbox, pieces: &mut Vec<Instance>, balls: &mut Vec<Instance>) {
     pieces.clear();
-    sim.for_rubble(|block, center, rotation| {
-        let seed = block.min.x + 911 * block.min.y + 17_471 * block.min.z;
-        let tint =
-            (0.955 + noise(seed as u32) * 0.05) * if block.material == 2 { 0.81 } else { 1. };
-        pieces.push(Instance::new(
-            center,
-            (block.size.as_vec3() - 0.02) * sim.detail.cell_size(),
-            rotation,
-            if block.material == 5 { 5. } else { 3. },
-            tint,
-        ));
+    sim.for_rigid(|block, center, rotation| {
+        pieces.push(fragment(sim, block, center, rotation));
     });
     balls.clear();
     sim.for_balls(|center, radius| {
@@ -328,7 +335,7 @@ pub struct Renderer {
     cached: Option<(usize, usize)>,
     old_tick: u64,
     old_mix: f32,
-    old_active: usize,
+    old_moving: bool,
     old_launches: usize,
     old_bodies: usize,
 }
@@ -380,7 +387,7 @@ impl Renderer {
             cached: None,
             old_tick: 0,
             old_mix: 0.,
-            old_active: 0,
+            old_moving: false,
             old_launches: 0,
             old_bodies: 0,
         }
@@ -423,6 +430,15 @@ impl Renderer {
         } else {
             moving_instances(sim, &mut self.chunks.instances, &mut self.balls.instances);
         }
+        // Visual spill is append-only. Reconstruct its recorded transform
+        // from the clock rather than storing it hundreds of times.
+        let stats = sample.map_or(sim.stats, |s| s.frame.stats);
+        let partial = sample.map_or(0., |s| {
+            (s.next.stats.ticks - s.frame.stats.ticks) as f32 * s.mix
+        });
+        sim.for_carried(stats, partial, |b, p, q| {
+            self.chunks.instances.push(fragment(sim, b, p, q))
+        });
         self.chunks.upload(ctx);
         self.balls.upload(ctx);
     }
@@ -446,13 +462,13 @@ impl Renderer {
         }
         let changed = rebuild
             || self.old_mix != mix
-            || (self.old_tick != stats.ticks && (self.old_active + stats.active > 0))
+            || (self.old_tick != stats.ticks && (self.old_moving || stats.moving()))
             || self.old_bodies != stats.bodies
             || self.old_launches != stats.launches
-            || self.old_active != stats.active;
+            || self.old_moving != stats.moving();
         self.old_mix = mix;
         self.old_tick = stats.ticks;
-        self.old_active = stats.active;
+        self.old_moving = stats.moving();
         self.old_launches = stats.launches;
         self.old_bodies = stats.bodies;
 

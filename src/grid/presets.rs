@@ -268,6 +268,8 @@ fn tower(g: &mut Grid, [cx, cz]: [i32; 2], [bays, depth]: [i32; 2], levels: i32,
 
 fn skybridges() -> Grid {
     let mut g = Grid::new(ivec3(143, 236, 40), 35);
+    // The galleries do not make these two towers a single balancing unit.
+    g.sections = 2;
     tower(&mut g, [24, 20], [5, 4], 29, Facade::Bands);
     tower(&mut g, [118, 20], [5, 4], 24, Facade::Fins);
     // Two open galleries, each consisting of a floor, a roof and posts.
