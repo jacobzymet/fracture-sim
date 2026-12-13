@@ -1,0 +1,16 @@
+[package]
+name = "physics-destruction-sim"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "A desktop sandbox for experimenting with block fracture and collapse"
+
+[dependencies]
+macroquad = { version = "=0.4.14", default-features = false }
+rapier3d = { version = "0.26", default-features = false, features = ["dim3", "f32"] }
+
+[profile.release]
+codegen-units = 8
+
+[profile.dev.package."*"]
+opt-level = 2
