@@ -1,6 +1,7 @@
 //! Dense lattice for the anchored structure. A cell is one visible masonry unit;
 //! it is *not* a rigid body. The physics engine sees a union of disjoint boxes.
 use glam::{ivec3, vec3, IVec3, Vec3};
+use rayon::prelude::*;
 use std::collections::VecDeque;
 
 mod balance;
@@ -68,8 +69,9 @@ fn shift(mut blocks: Vec<BlockBox>, base: IVec3) -> Vec<BlockBox> {
 
 impl Lot {
     fn rebuild(&mut self) {
-        self.collision = shift(self.grid.anchored_boxes(), self.base);
-        self.drawing = shift(self.grid.render_boxes(), self.base);
+        let (collision, drawing) = self.grid.surfaces();
+        self.collision = shift(collision, self.base);
+        self.drawing = shift(drawing, self.base);
     }
 }
 
@@ -85,6 +87,38 @@ impl Grid {
         let dim = self.dim;
         let mut fine = Self::new(dim * 2, self.span.saturating_mul(2).saturating_add(1));
         fine.sections = self.sections;
+        // Refining a district twice used to expand all the empty streets
+        // as well as its individual lots. Refine the occupied subgrids only
+        // and mirror their results in their original, stable order.
+        if !self.lots.is_empty() {
+            let expand = |mut boxes: Vec<BlockBox>| {
+                for b in &mut boxes {
+                    b.min *= 2;
+                    b.size *= 2;
+                }
+                boxes
+            };
+            let lots: Vec<Lot> = self
+                .lots
+                .into_par_iter()
+                .map(|lot| {
+                    let base = lot.base * 2;
+                    let mut grid = lot.grid.refined();
+                    grid.origin = fine.origin + base.as_vec3();
+                    Lot {
+                        base,
+                        grid,
+                        collision: expand(lot.collision),
+                        drawing: expand(lot.drawing),
+                    }
+                })
+                .collect();
+            for lot in &lots {
+                fine.copy_lot(lot.base, &lot.grid);
+            }
+            fine.lots = lots;
+            return fine;
+        }
         let width = dim.x as usize;
         let next = width * 2;
         let level = next * (dim.z * 2) as usize;
@@ -105,26 +139,6 @@ impl Grid {
             }
             fine.cells.copy_within(start..start + level, start + level);
         }
-        // Disjoint lots already have exact merged surfaces and colliders.
-        // Reuse these until the first change, then rebuild only that lot.
-        let expand = |mut boxes: Vec<BlockBox>| {
-            for b in &mut boxes {
-                b.min *= 2;
-                b.size *= 2;
-            }
-            boxes
-        };
-        for lot in self.lots {
-            let base = lot.base * 2;
-            let mut grid = lot.grid.refined();
-            grid.origin = fine.origin + base.as_vec3();
-            fine.lots.push(Lot {
-                base,
-                grid,
-                collision: expand(lot.collision),
-                drawing: expand(lot.drawing),
-            });
-        }
         fine
     }
 
@@ -138,6 +152,18 @@ impl Grid {
             "lots must be separated by an air gap"
         );
         grid.origin = self.origin + base.as_vec3();
+        self.copy_lot(base, &grid);
+        let mut lot = Lot {
+            base,
+            grid,
+            collision: vec![],
+            drawing: vec![],
+        };
+        lot.rebuild();
+        self.lots.push(lot);
+    }
+
+    fn copy_lot(&mut self, base: IVec3, grid: &Grid) {
         let width = grid.dim.x as usize;
         for y in 0..grid.dim.y {
             for z in 0..grid.dim.z {
@@ -147,14 +173,28 @@ impl Grid {
                 self.cells[start..start + width].copy_from_slice(&grid.cells[src..src + width]);
             }
         }
-        let mut lot = Lot {
-            base,
-            grid,
-            collision: vec![],
-            drawing: vec![],
-        };
-        lot.rebuild();
-        self.lots.push(lot);
+    }
+
+    fn surfaces(&self) -> (Vec<BlockBox>, Vec<BlockBox>) {
+        if self.cells.len() < 190_000 {
+            (self.anchored_boxes(), self.render_boxes())
+        } else {
+            rayon::join(|| self.anchored_boxes(), || self.render_boxes())
+        }
+    }
+
+    pub(crate) fn initial_count(&self) -> usize {
+        if let Some(cache) = &self.cache {
+            cache.collision.iter().map(|b| b.count()).sum()
+        } else if !self.lots.is_empty() {
+            self.lots
+                .iter()
+                .flat_map(|lot| &lot.collision)
+                .map(|b| b.count())
+                .sum()
+        } else {
+            self.count()
+        }
     }
 
     pub(crate) fn group_count(&self) -> usize {
@@ -233,10 +273,62 @@ impl Grid {
         self.partition(self.cells.clone(), self.dim.max_element(), true)
     }
 
-    // A 0/1 breadth-first search: upward loads cost nothing, each sideways
-    // transfer costs one. Disallowing downward transfer prevents hanging columns.
-    // No per-frame lattice scan: recalculate only when some cells were removed.
+    // All zero-cost edges point up. Each complete layer is therefore an
+    // exact starting solution for the one above. If that layer only loses
+    // occupied cells, none of the surviving costs can improve. An improvement
+    // must first cross into a *new* cell, so seed just those transitions.
     fn support_field(&self) -> Vec<u8> {
+        let plane = (self.dim.x * self.dim.z) as usize;
+        let mut cost = vec![u8::MAX; self.cells.len()];
+        let mut queue = VecDeque::new();
+        for (d, &cell) in cost.iter_mut().take(plane).zip(&self.cells) {
+            if cell != 0 {
+                *d = 0;
+            }
+        }
+        for start in (plane..self.cells.len()).step_by(plane) {
+            let below = start - plane..start;
+            if self.cells[below.clone()] == self.cells[start..start + plane] {
+                cost.copy_within(below, start);
+                continue;
+            }
+            for i in start..start + plane {
+                if self.cells[i] == 0 {
+                    continue;
+                }
+                if self.cells[i - plane] != 0 {
+                    cost[i] = cost[i - plane];
+                } else {
+                    let mut best = u8::MAX;
+                    self.sides(i, |j| {
+                        if self.cells[j] != 0 {
+                            best = best.min(cost[j - plane]);
+                        }
+                    });
+                    if best < self.span {
+                        cost[i] = best + 1;
+                        queue.push_back(i);
+                    }
+                }
+            }
+            while let Some(i) = queue.pop_front() {
+                let d = cost[i];
+                if d < self.span {
+                    self.sides(i, |j| {
+                        if self.cells[j] != 0 && cost[j] > d + 1 {
+                            cost[j] = d + 1;
+                            queue.push_back(j);
+                        }
+                    });
+                }
+            }
+        }
+        cost
+    }
+
+    // Full 0/1 graph walk retained as an independent test oracle.
+    #[cfg(test)]
+    fn reference_support_field(&self) -> Vec<u8> {
         let w = self.dim.x as usize;
         let plane = (self.dim.x * self.dim.z) as usize;
         let mut dist = vec![u8::MAX; self.cells.len()];
@@ -448,9 +540,18 @@ impl Grid {
         let mut boxes = Vec::new();
         let width = self.dim.x;
         let plane = width * self.dim.z;
-        for i in 0..cells.len() {
+        let mut i = 0;
+        while i < cells.len() {
+            // Horizontal runs behind the cursor have already been removed.
+            // Skip long stretches of air with a fixed-size comparison.
             if cells[i] == 0 {
-                continue;
+                while cells[i..].starts_with(&[0; 32]) {
+                    i += 32;
+                }
+                if i == cells.len() || cells[i] == 0 {
+                    i += 1;
+                    continue;
+                }
             }
             let k = i as i32;
             let p = ivec3(k % width, k / plane, k % plane / width);
@@ -483,6 +584,7 @@ impl Grid {
                     cells[row(y, z)].fill(0);
                 }
             }
+            i += size.x as usize;
             boxes.push(BlockBox {
                 min: p,
                 size,
@@ -503,6 +605,31 @@ pub fn noise(seed: u32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layered_walk_matches_full_search_on_discontinuous_and_repeated_masks() {
+        for seed in 0..96u32 {
+            let mut g = Grid::new(
+                ivec3(1 + (seed % 17) as i32, 17, 1 + (seed * 7 % 11) as i32),
+                (seed % 12) as u8,
+            );
+            let n = (g.dim.x * g.dim.z) as usize;
+            for i in 0..g.cells.len() {
+                g.cells[i] = if i >= n && (i / n).is_multiple_of(4) {
+                    g.cells[i - n]
+                } else if noise(seed * 7919 + i as u32) < (seed % 13) as f32 / 13. {
+                    1 + (i % 4) as u8
+                } else {
+                    0
+                };
+            }
+            assert_eq!(
+                g.support_field(),
+                g.reference_support_field(),
+                "seed {seed}"
+            );
+        }
+    }
 
     #[test]
     fn finer_blocks_keep_the_shape_but_can_separate_individually() {
@@ -573,6 +700,34 @@ mod tests {
             assert_eq!(volume(split.render_boxes()), split.count());
             assert_eq!(volume(split.anchored_boxes()), split.count());
         }
+    }
+
+    #[test]
+    fn sparse_lot_refinement_matches_dense_occupancy_and_order() {
+        let mut grid = Grid::new(ivec3(37, 16, 27), 5);
+        for (index, (x, z)) in [(22, 2), (5, 3), (4, 15), (21, 14)].into_iter().enumerate() {
+            let mut lot = Grid::new(ivec3(10, 15, 9), 5);
+            lot.fill([0, 0, 0], [10, 3 + index as i32, 9], 1 + index as u8);
+            lot.fill([1, 0, 2], [3, 9 + index as i32, 6], 5);
+            grid.add_lot(ivec3(x, 0, z), lot);
+        }
+        let originals: Vec<_> = grid.lots.iter().map(|lot| lot.base * 2).collect();
+        let mut direct = grid.clone();
+        direct.lots.clear();
+        let fine = grid.refined();
+        assert_eq!(fine.cells, direct.refined().cells);
+        assert_eq!(fine.initial_count(), fine.count());
+        assert_eq!(
+            fine.lots.iter().map(|lot| lot.base).collect::<Vec<_>>(),
+            originals
+        );
+        assert_eq!(
+            fine.render_boxes()
+                .into_iter()
+                .map(BlockBox::count)
+                .sum::<usize>(),
+            fine.count()
+        );
     }
 
     #[test]

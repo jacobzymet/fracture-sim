@@ -91,19 +91,28 @@ A grid stores every block. On an impact the simulator removes a local group of c
 
 Skyline's 8,603,552 fine cells are **not** 8.6 million independent moving rigid bodies. While anchored, adjacent blocks share collision boxes and larger drawing surfaces. The shader preserves every exposed cell joint. Skyline also keeps collision shapes and support data separate across the air gaps between towers. Damaging one tower does not force the other eight to repeat their support checks. Large falling groups can crack a second time when a collision abruptly slows them. Each new piece keeps its share of the original cells and mass, its orientation and its motion. This does not increase the Fractured or Unsupported counts. The contact solver handles up to 1,024 debris groups and 14 spheres. Beyond that budget, smaller fragments keep their geometry and continue to tumble on simpler paths until they reach the floor. Those visual fragments remain in the scene and replay, but don't interact with other bodies or count as **Awake**. Resetting the scene clears both kinds of debris. The figures use game units and a simplified support rule, not calibrated material properties or an engineering safety model.
 
+### Performance
+
+On a machine with two or more available CPU cores, scene preparation and the physics solver share two worker threads. Separate groups of blocks can run in parallel. A pile that is all touching may still require mostly sequential work. Larger grids reuse matching layers and only revisit the parts where paths can change. Skyline builds its individual lots in parallel rather than refining all the empty streets as well.
+
+Drawing uses instanced OpenGL on the graphics thread, with the GPU handling materials, joints between tiles and shadows on a hardware-accelerated desktop. Physics runs on the CPU. The app gives physics about 12 ms per frame at 60 Hz and allows up to 40 ms on slower displays before returning to input. A single long step still runs to completion. This can slow game time during a busy collapse; it does not delete steps from a recording, change the tick length or discard debris.
+
 ## Verify
 
 ```sh
 cargo test --release --locked
 cargo run --release --locked -- --smoke
 cargo run --release --locked --example profile
+cargo run --release --locked --example profile -- --stress
 cargo run --release --locked -- --scene skyline --first-person
 cargo run --release --locked -- --scene tower --detail standard
 cargo run --release --locked -- --scene wall --burst 3 --demo --ticks 19
 cargo run --release --locked -- --scene balance --demo --ticks 143 --window 1280x800 --screenshot preview.png
 ```
 
-The smoke run needs no display. It launches one sphere in each preset at both detail levels, advances 135 steps, checks that blocks detached, and checks bookkeeping and finite positions. It reports physics-only timings, **not FPS**. The profile example separates setup, collider counts, grouping work, impact cost peak awake bodies and secondary splits for the same short runs. These are example workloads, not worst-case limits.
+The smoke run needs no display. It launches one sphere in each preset at both detail levels, advances 135 steps, checks that blocks detached, and checks bookkeeping and finite positions. It reports physics-only timings, **not FPS**. The profile example separates setup, collider counts, grouping work, impact cost, peak awake bodies and secondary splits for the same short runs. These are example workloads, not worst-case limits.
+
+For a longer comparison, run the profile with `--stress`. The first five rows each time 270 steps in Fine detail. The last two run 420 steps with 20 repeated inputs cycling through all four modes. Every row checks that fixed and detached geometry still accounts for every starting tile. `edits` sums the time of ticks that changed the grid; `p95_tick` is the 95th percentile of all step times. Compare multiple runs on the same machine with the same settings. The setup, validation and rendering costs are not part of `elapsed`.
 
 After changing scene layouts, build the release application and run `cargo run --release --locked --example gallery` on a desktop with graphics support to refresh the embedded preview sheet. Rebuild the app to include it. The scene browser never needs to load twelve simulations at runtime.
 

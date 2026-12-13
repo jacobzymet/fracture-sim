@@ -15,7 +15,7 @@ use physics_destruction_sim::{
 };
 use render::Renderer;
 use replay::{Playback, Reel};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use ui::{Action, Hud, Param, Status, SPEEDS};
 
 struct Options {
@@ -572,6 +572,23 @@ impl App {
     }
 }
 
+// Bound catch-up work, not the fixed physics step. A slow frame must not
+// queue a second long stretch of simulation before the next input poll.
+// No state is skipped: under sustained load game time simply runs slower.
+fn pace(mut debt: f32, frame_time: f32, mut tick: impl FnMut() -> Duration) -> f32 {
+    // A display running at 20 Hz normally needs four or five ticks per
+    // frame. A fixed 12 ms cutoff starves it even when full speed is
+    // sustainable. Allow more catch-up on slower displays, but cap stalls.
+    let budget = Duration::from_secs_f32((frame_time * 0.72).clamp(0.012, 0.040));
+    while debt >= DT {
+        debt -= DT;
+        if tick() >= budget {
+            return debt.min(2. * DT);
+        }
+    }
+    debt
+}
+
 impl EventHandler for App {
     fn update(&mut self) {
         let now = Instant::now();
@@ -603,11 +620,11 @@ impl EventHandler for App {
         if let Some(w) = &mut self.watch {
             w.advance(dt, &self.reel);
         } else if !self.paused {
-            self.accumulator += dt * SPEEDS[self.speed];
-            while self.accumulator >= DT {
+            let due = self.accumulator + dt * SPEEDS[self.speed];
+            self.accumulator = pace(due, dt, || {
                 self.simulate();
-                self.accumulator -= DT;
-            }
+                now.elapsed()
+            });
         }
     }
 
@@ -937,4 +954,57 @@ fn main() {
     start(conf, move || {
         Box::new(App::new(opt, window::new_rendering_backend(), extent()))
     });
+}
+
+#[cfg(test)]
+mod pacing_tests {
+    use super::*;
+
+    #[test]
+    fn a_slow_frame_yields_to_input_and_limits_future_debt() {
+        let mut steps = 0;
+        let carry = pace(8.5 * DT, 0.1, || {
+            steps += 1;
+            Duration::from_millis(steps * 21)
+        });
+        assert_eq!(steps, 2);
+        assert_eq!(carry, 2. * DT);
+        let remainder = pace(carry + DT * 0.25, 0.016, || {
+            steps += 1;
+            Duration::from_millis(1)
+        });
+        assert_eq!(steps, 4);
+        assert!((remainder - DT * 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_slow_display_can_advance_the_full_game_clock() {
+        // One second at 20 Hz. A 6 ms tick leaves ample time to draw but a
+        // fixed 12 ms cutoff would have run at less than half speed.
+        let mut debt = 0.;
+        let mut total_steps = 0;
+        for _ in 0..20 {
+            let mut work = Duration::ZERO;
+            debt = pace(debt + 0.05, 0.05, || {
+                total_steps += 1;
+                work += Duration::from_millis(6);
+                work
+            });
+        }
+        assert!(total_steps >= 89);
+        assert!((total_steps as f32 * DT + debt - 1.).abs() < 0.0001);
+        assert!(debt < DT);
+    }
+
+    #[test]
+    fn cheap_steps_preserve_the_full_clock_and_fraction() {
+        let mut steps = 0;
+        let remainder = pace(7.5 * DT, 0.09, || {
+            steps += 1;
+            Duration::from_millis(steps)
+        });
+        assert_eq!(steps, 7);
+        assert!((remainder - 0.5 * DT).abs() < 1e-6);
+        assert_eq!(pace(remainder, 0.016, || unreachable!()), remainder);
+    }
 }

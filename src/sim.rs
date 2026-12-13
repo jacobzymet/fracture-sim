@@ -3,6 +3,7 @@
 //! Only the anchored lattice participates in the bond rule in grid.rs.
 mod burst;
 mod carried;
+mod workers;
 use crate::grid::{noise, BlockBox, Grid, Scene};
 pub use burst::Burst;
 use glam::{vec3, Quat, Vec3};
@@ -147,6 +148,10 @@ impl Sandbox {
     }
 
     pub fn with_detail(scene: Scene, detail: Detail) -> Self {
+        workers::run(|| Self::build(scene, detail))
+    }
+
+    fn build(scene: Scene, detail: Detail) -> Self {
         let grid = match detail {
             Detail::Standard => scene.build(),
             Detail::Fine => {
@@ -160,7 +165,7 @@ impl Sandbox {
             }
         };
         let stats = Stats {
-            total: grid.count(),
+            total: grid.initial_count(),
             ..Stats::default()
         };
         let groups = grid.group_count();
@@ -587,6 +592,10 @@ impl Sandbox {
         if self.balls.is_empty() && self.stats.active == 0 {
             return;
         }
+        workers::run(|| self.step_active());
+    }
+
+    fn step_active(&mut self) {
         self.impacts();
         self.pipeline.step(
             &Vector::new(0., -32., 0.),

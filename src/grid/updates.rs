@@ -1,5 +1,5 @@
 //! Incremental support repair for the larger fine lattices. The complete
-//! 0/1 search in grid.rs is the source of truth and the fallback for big cuts.
+//! layered search in grid.rs is the source of truth and the fallback for big cuts.
 use super::*;
 
 const INF: u8 = u8::MAX;
@@ -17,7 +17,7 @@ impl Grid {
         if !self.lots.is_empty() || self.cells.len() < 190_000 {
             return;
         }
-        let cost = self.support_field();
+        let (cost, (collision, drawing)) = rayon::join(|| self.support_field(), || self.surfaces());
         // The incremental update assumes the starting scene is stable.
         if cost
             .iter()
@@ -26,8 +26,6 @@ impl Grid {
         {
             return;
         }
-        let collision = self.anchored_boxes();
-        let drawing = self.render_boxes();
         let base_boxes = collision.len() + drawing.len();
         self.cache = Some(Box::new(Cache {
             cost,
@@ -38,7 +36,7 @@ impl Grid {
     }
 
     #[inline]
-    fn sides(&self, i: usize, mut visit: impl FnMut(usize)) {
+    pub(super) fn sides(&self, i: usize, mut visit: impl FnMut(usize)) {
         let w = self.dim.x as usize;
         let plane = w * self.dim.z as usize;
         let row = i % plane;
@@ -178,8 +176,7 @@ impl Cache {
         if self.collision.len() + self.drawing.len() > self.base_boxes * 2 + 512
             || size.element_product() as usize > g.cells.len() / 2
         {
-            self.collision = g.anchored_boxes();
-            self.drawing = g.render_boxes();
+            (self.collision, self.drawing) = g.surfaces();
             self.base_boxes = self.collision.len() + self.drawing.len();
             return;
         }
