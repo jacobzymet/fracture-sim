@@ -3,99 +3,8 @@
 use glam::{ivec3, vec3, IVec3, Vec3};
 use std::collections::VecDeque;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Scene {
-    Atrium,
-    Span,
-    Wall,
-    District,
-}
-
-impl Scene {
-    pub const ALL: [Self; 4] = [Self::Atrium, Self::Span, Self::Wall, Self::District];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Atrium => "Atrium",
-            Self::Span => "Viaduct",
-            Self::Wall => "Screen wall",
-            Self::District => "Terraces",
-        }
-    }
-
-    pub fn build(self) -> Grid {
-        match self {
-            Self::Atrium => frame(5, 3, 4, false),
-            Self::District => frame(9, 6, 8, true),
-            Self::Span => {
-                let mut g = Grid::new(ivec3(116, 29, 17), 12);
-                for x in (3..=108).step_by(21) {
-                    g.fill([x, 0, 2], [5, 3, 13], 2);
-                    for z in [3, 10] {
-                        g.fill([x, 3, z], [5, 17, 4], 1);
-                    }
-                    g.fill([x - 1, 17, 2], [7, 3, 13], 1);
-                    g.fill([x - 3, 20, 1], [11, 2, 15], 2);
-                }
-                g.fill([0, 22, 0], [116, 3, 17], 1);
-                g.fill([0, 25, 0], [116, 1, 17], 2);
-                for z in [0, 16] {
-                    for x in (0..116).step_by(5) {
-                        g.fill([x, 26, z], [1, 2, 1], 1);
-                    }
-                    g.fill([0, 28, z], [116, 1, 1], 1);
-                }
-                g
-            }
-            Self::Wall => {
-                let mut g = Grid::new(ivec3(59, 30, 11), 8);
-                g.fill([0, 0, 3], [59, 29, 4], 1);
-                for x in (0..=56).step_by(14) {
-                    g.fill([x, 0, 0], [3, 5, 11], 2);
-                    g.fill([x, 5, 1], [3, 23, 9], 1);
-                }
-                g.fill([0, 28, 2], [59, 2, 6], 2);
-                g
-            }
-        }
-    }
-}
-
-// Each storey has open bays, corner piers and a recessed edge beam.
-fn frame(bays: i32, depth: i32, floors: i32, stepped: bool) -> Grid {
-    let width = 13 * bays + 6;
-    let length = 13 * depth + 6;
-    let mut g = Grid::new(ivec3(width, floors * 11 + 2, length), 11);
-    for floor in 0..floors {
-        let y = floor * 11;
-        let cut = if stepped { floor / 2 } else { 0 };
-        let front = if stepped { floor / 3 } else { 0 };
-        let left = cut * 13;
-        let run = width - left;
-        let reach = length - front * 13;
-        for i in cut..=bays {
-            for j in 0..=depth - front {
-                g.fill([i * 13 + 1, y, j * 13 + 1], [4, 9, 4], 1);
-            }
-        }
-        for z in [1, reach - 4] {
-            g.fill([left + 1, y + 8, z], [run - 2, 1, 3], 2);
-        }
-        for x in [left + 1, width - 4] {
-            g.fill([x, y + 8, 1], [3, 1, reach - 2], 2);
-        }
-        g.fill([left, y + 9, 0], [run, 2, reach], 1);
-        if floor == floors - 1 {
-            for z in [0, reach - 1] {
-                g.fill([left, y + 11, z], [run, 2, 1], 1);
-            }
-            for x in [left, width - 1] {
-                g.fill([x, y + 11, 0], [1, 2, reach], 1);
-            }
-        }
-    }
-    g
-}
+mod presets;
+pub use presets::Scene;
 
 #[derive(Clone, Copy, Debug)]
 pub struct BlockBox {
@@ -119,7 +28,8 @@ impl BlockBox {
 pub struct Grid {
     pub dim: IVec3,
     pub origin: Vec3,
-    pub cells: Vec<u8>,
+    cells: Vec<u8>,
+    lots: Vec<Lot>,
     // Maximum number of sideways bond transfers on a path to the base.
     span: u8,
 }
@@ -128,9 +38,80 @@ pub struct Grid {
 pub struct Fracture {
     pub hit: Vec<BlockBox>,
     pub dropped: Vec<BlockBox>,
+    pub(crate) changed: Vec<usize>,
+}
+
+// Separate grids are valid only across a permanent gap, never through a
+// continuous structure. Keep a compact local copy per lot for support walks
+// and one global occupancy array for fast cross-lot contact queries.
+#[derive(Clone)]
+struct Lot {
+    base: IVec3,
+    grid: Grid,
+    collision: Vec<BlockBox>,
+    drawing: Vec<BlockBox>,
+}
+
+fn shift(mut blocks: Vec<BlockBox>, base: IVec3) -> Vec<BlockBox> {
+    for b in &mut blocks {
+        b.min += base;
+    }
+    blocks
+}
+
+impl Lot {
+    fn rebuild(&mut self) {
+        self.collision = shift(self.grid.anchored_boxes(), self.base);
+        self.drawing = shift(self.grid.render_boxes(), self.base);
+    }
 }
 
 impl Grid {
+    pub fn cells(&self) -> &[u8] {
+        &self.cells
+    }
+
+    fn add_lot(&mut self, base: IVec3, mut grid: Grid) {
+        let end = base + grid.dim;
+        assert!(base.y == 0 && base.cmpge(IVec3::ZERO).all() && end.cmple(self.dim).all());
+        assert!(
+            grid.lots.is_empty()
+                && self.lots.iter().all(|other| end.cmplt(other.base).any()
+                    || (other.base + other.grid.dim).cmplt(base).any()),
+            "lots must be separated by an air gap"
+        );
+        grid.origin = self.origin + base.as_vec3();
+        let width = grid.dim.x as usize;
+        for y in 0..grid.dim.y {
+            for z in 0..grid.dim.z {
+                let row = ivec3(0, y, z);
+                let start = self.index(base + row);
+                let src = grid.index(row);
+                self.cells[start..start + width].copy_from_slice(&grid.cells[src..src + width]);
+            }
+        }
+        let mut lot = Lot {
+            base,
+            grid,
+            collision: vec![],
+            drawing: vec![],
+        };
+        lot.rebuild();
+        self.lots.push(lot);
+    }
+
+    pub(crate) fn group_count(&self) -> usize {
+        self.lots.len().max(1)
+    }
+
+    pub(crate) fn collision_group(&self, index: usize) -> Vec<BlockBox> {
+        if self.lots.is_empty() {
+            self.anchored_boxes()
+        } else {
+            self.lots[index].collision.clone()
+        }
+    }
+
     fn new(dim: IVec3, span: u8) -> Self {
         let v = dim.as_vec3();
         Self {
@@ -138,6 +119,7 @@ impl Grid {
             origin: vec3(-v.x * 0.5, 0., -v.z * 0.5),
             cells: vec![0; (dim.x * dim.y * dim.z) as usize],
             span,
+            lots: Vec::new(),
         }
     }
 
@@ -173,16 +155,14 @@ impl Grid {
     // Merge only like materials for drawing. The shader still evaluates
     // every visible joint and every cell's tint in the original grid space.
     pub fn render_boxes(&self) -> Vec<BlockBox> {
-        let mut result = Vec::new();
-        for kind in [1, 2] {
-            let cells = self
-                .cells
+        if !self.lots.is_empty() {
+            return self
+                .lots
                 .iter()
-                .map(|&value| if value == kind { kind } else { 0 })
+                .flat_map(|lot| lot.drawing.iter().copied())
                 .collect();
-            result.extend(self.partition(cells, self.dim.max_element()));
         }
-        result
+        self.partition(self.cells.clone(), self.dim.max_element(), true)
     }
 
     // A 0/1 breadth-first search: upward loads cost nothing, each sideways
@@ -267,6 +247,33 @@ impl Grid {
     }
 
     pub fn fracture(&mut self, center: Vec3, radius: f32) -> Fracture {
+        if self.lots.is_empty() {
+            return self.fracture_local(center, radius, IVec3::ZERO, self.dim);
+        }
+        let mut out = Fracture::default();
+        for (i, lot) in self.lots.iter_mut().enumerate() {
+            let lo = lot.grid.origin;
+            let hi = lo + lot.grid.dim.as_vec3();
+            if center.distance_squared(center.clamp(lo, hi)) > (radius + 1.).powi(2) {
+                continue;
+            }
+            let cut = lot.grid.fracture_local(center, radius, lot.base, self.dim);
+            if cut.hit.is_empty() {
+                continue;
+            }
+            lot.rebuild();
+            out.changed.push(i);
+            out.hit.extend(shift(cut.hit, lot.base));
+            out.dropped.extend(shift(cut.dropped, lot.base));
+        }
+        // Mirror actual removals, never re-scan or re-mesh adjacent buildings.
+        for block in out.hit.iter().chain(&out.dropped) {
+            self.fill(block.min.to_array(), block.size.to_array(), 0);
+        }
+        out
+    }
+
+    fn fracture_local(&mut self, center: Vec3, radius: f32, base: IVec3, world: IVec3) -> Fracture {
         let mut cut = vec![0; self.cells.len()];
         let local = center - self.origin;
         let min = (local - radius - 1.).floor().as_ivec3().max(IVec3::ZERO);
@@ -278,7 +285,9 @@ impl Grid {
                     let p = ivec3(x, y, z);
                     let i = self.index(p);
                     let d = (p.as_vec3() + 0.5).distance_squared(local);
-                    let r = radius + (noise(i as u32) - 0.5) * 0.66;
+                    let q = p + base;
+                    let seed = q.x + world.x * (q.z + world.z * q.y);
+                    let r = radius + (noise(seed as u32) - 0.5) * 0.66;
                     if d <= r * r && self.cells[i] != 0 {
                         cut[i] = std::mem::take(&mut self.cells[i]);
                         n += 1;
@@ -294,18 +303,26 @@ impl Grid {
         let edge = ((n as f32 / 80.).cbrt().ceil() as i32).clamp(1, 5);
         let panel = ((unsupported as f32 / 120.).cbrt().ceil() as i32).clamp(3, 22);
         Fracture {
-            hit: self.partition(cut, edge),
-            dropped: self.partition(lost, panel),
+            hit: self.partition(cut, edge, false),
+            dropped: self.partition(lost, panel, false),
+            changed: vec![0],
         }
     }
 
     pub fn anchored_boxes(&self) -> Vec<BlockBox> {
-        self.partition(self.cells.clone(), self.dim.max_element())
+        if !self.lots.is_empty() {
+            return self
+                .lots
+                .iter()
+                .flat_map(|lot| lot.collision.iter().copied())
+                .collect();
+        }
+        self.partition(self.cells.clone(), self.dim.max_element(), false)
     }
 
     // Maximal occupied runs, grown along the horizontal plane first. The cap
     // controls fracture granularity, never the number of visible masonry units.
-    fn partition(&self, mut cells: Vec<u8>, cap: i32) -> Vec<BlockBox> {
+    fn partition(&self, mut cells: Vec<u8>, cap: i32, by_kind: bool) -> Vec<BlockBox> {
         let mut boxes = Vec::new();
         let width = self.dim.x;
         let plane = width * self.dim.z;
@@ -317,17 +334,26 @@ impl Grid {
             let p = ivec3(k % width, k / plane, k % plane / width);
             let mut size = IVec3::ONE;
             let max = (self.dim - p).min(IVec3::splat(cap));
-            while size.x < max.x && cells[i + size.x as usize] != 0 {
+            let material = cells[i];
+            let matches = |value| value != 0 && (!by_kind || value == material);
+            let solid = |row: &[u8]| {
+                if by_kind {
+                    row.iter().all(|&v| v == material)
+                } else {
+                    !row.contains(&0)
+                }
+            };
+            while size.x < max.x && matches(cells[i + size.x as usize]) {
                 size.x += 1;
             }
             let row = |y: i32, z: i32| {
                 let start = i + (y * plane + z * width) as usize;
                 start..start + size.x as usize
             };
-            while size.z < max.z && !cells[row(0, size.z)].contains(&0) {
+            while size.z < max.z && solid(&cells[row(0, size.z)]) {
                 size.z += 1;
             }
-            while size.y < max.y && (0..size.z).all(|z| !cells[row(size.y, z)].contains(&0)) {
+            while size.y < max.y && (0..size.z).all(|z| solid(&cells[row(size.y, z)])) {
                 size.y += 1;
             }
             for y in 0..size.y {
@@ -381,6 +407,46 @@ mod tests {
             assert_eq!(loose, 0);
         }
         assert!(Scene::District.build().count() >= 100_000);
+    }
+
+    #[test]
+    fn skyline_updates_only_changed_lots_and_matches_full_support_walk() {
+        let mut split = Scene::Skyline.build();
+        assert_eq!(split.group_count(), 9);
+        assert!(split.count() > 1_000_000);
+        let mut reference = split.clone();
+        reference.lots.clear();
+        for i in 0..split.group_count() {
+            let boxes = &split.lots[i].collision;
+            let p = boxes[boxes.len() / 2].center(split.origin);
+            let change = split.fracture(p, 7.);
+            assert_eq!(change.changed, vec![i]);
+            reference.fracture(p, 7.);
+            assert!(
+                split.cells == reference.cells,
+                "different occupancy in lot {i}"
+            );
+            let volume =
+                |boxes: Vec<BlockBox>| boxes.into_iter().map(BlockBox::count).sum::<usize>();
+            assert_eq!(volume(split.render_boxes()), split.count());
+            assert_eq!(volume(split.anchored_boxes()), split.count());
+        }
+    }
+
+    #[test]
+    fn one_cut_can_cross_a_lot_boundary() {
+        let mut g = Grid::new(ivec3(9, 6, 4), 4);
+        for x in [0, 5] {
+            let mut piece = Grid::new(ivec3(4, 6, 4), 4);
+            piece.fill([0, 0, 0], [4, 6, 4], 1);
+            g.add_lot(ivec3(x, 0, 0), piece);
+        }
+        let mut reference = g.clone();
+        reference.lots.clear();
+        let p = vec3(0., 1., 0.);
+        assert_eq!(g.fracture(p, 2.).changed, vec![0, 1]);
+        reference.fracture(p, 2.);
+        assert_eq!(g.cells, reference.cells);
     }
 
     #[test]

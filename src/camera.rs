@@ -3,7 +3,7 @@ use physics_destruction_sim::{grid::Scene, sim::Sandbox};
 
 const FOV: f32 = 34_f32.to_radians();
 pub const NEAR: f32 = 0.6;
-pub const FAR: f32 = 1800.;
+pub const FAR: f32 = 2600.;
 
 #[derive(Clone, Copy)]
 pub struct Orbit {
@@ -12,16 +12,27 @@ pub struct Orbit {
     pub pitch: f32,
     pub distance: f32,
     home: f32,
+    pub fitted: Option<Vec2>,
 }
 
 impl Orbit {
-    pub fn frame(game: &Sandbox, aspect: f32) -> Self {
+    pub fn frame(game: &Sandbox, extent: Vec2) -> Self {
+        let aspect = extent.x / extent.y;
+        let vertical = crate::ui::vertical_fit(extent.y);
         let size = game.grid.dim.as_vec3();
         let (yaw, pitch) = match game.scene {
             Scene::Atrium => (0.58, 0.31),
             Scene::Span => (0.49, 0.27),
             Scene::Wall => (0.43, 0.23),
             Scene::District => (0.57, 0.34),
+            Scene::Tower => (0.59, 0.16),
+            Scene::Spire => (0.68, 0.19),
+            Scene::Skybridges => (0.42, 0.22),
+            Scene::Skyline => (0.49, 0.39),
+            Scene::Aqueduct => (0.46, 0.23),
+            Scene::Hangar => (0.56, 0.34),
+            Scene::Rotunda => (0.39, 0.45),
+            Scene::Balance => (0.57, 0.19),
         };
         let focus = Vec3::Y * (size.y * 0.46);
         let mut orbit = Self {
@@ -30,6 +41,7 @@ impl Orbit {
             pitch,
             distance: 1.,
             home: 1.,
+            fitted: Some(extent),
         };
         let out = orbit.out();
         let right = Vec3::Y.cross(out).normalize();
@@ -41,7 +53,7 @@ impl Orbit {
                 for z in [-0.5, 0.5] {
                     let p = vec3(x, y, z) * size - focus;
                     let fit_width = p.dot(right).abs() / (tan * aspect.max(0.25) * 0.85);
-                    let fit_height = p.dot(up).abs() / (tan * 0.76);
+                    let fit_height = p.dot(up).abs() / (tan * vertical);
                     home = home.max(fit_width.max(fit_height) + p.dot(out));
                 }
             }
@@ -63,28 +75,31 @@ impl Orbit {
     }
     pub fn ray(&self, screen: Vec2, extent: Vec2) -> Vec3 {
         let ndc = (screen / extent * 2. - 1.) * vec2(1., -1.);
-        let point = self
-            .view_proj(extent.x / extent.y)
-            .inverse()
-            .project_point3(ndc.extend(0.));
-        (point - self.eye()).normalize()
+        let out = self.out();
+        let right = Vec3::Y.cross(out).normalize();
+        let up = out.cross(right);
+        let tangent = (FOV / 2.).tan();
+        (-out + (right * ndc.x * (extent.x / extent.y) + up * ndc.y) * tangent).normalize()
     }
     pub fn rotate(&mut self, delta: Vec2) {
+        self.fitted = None;
         self.yaw = (self.yaw - delta.x * 0.006).rem_euclid(std::f32::consts::TAU);
         self.pitch = (self.pitch + delta.y * 0.006).clamp(0.015, 1.53);
     }
     pub fn pan(&mut self, delta: Vec2, viewport_height: f32) {
+        self.fitted = None;
         let right = Vec3::Y.cross(self.out()).normalize();
         let up = self.out().cross(right);
         self.focus += (-right * delta.x + up * delta.y)
             * (2. * self.distance * (FOV / 2.).tan() / viewport_height);
         self.focus = self
             .focus
-            .clamp(vec3(-160., 0., -160.), vec3(160., 140., 160.));
+            .clamp(vec3(-160., 0., -160.), vec3(160., 350., 160.));
     }
     pub fn zoom(&mut self, ticks: f32) {
-        self.distance =
-            (self.distance * (-0.105 * ticks).exp()).clamp(8., (self.home * 2.4).min(390.));
+        self.fitted = None;
+        self.distance = (self.distance * (-0.105 * ticks).exp())
+            .clamp(8., (self.home * 2.4).min(1250.).max(self.home));
     }
 }
 
@@ -96,7 +111,7 @@ mod tests {
     fn screen_ray_round_trip() {
         let sim = Sandbox::new(Scene::Atrium);
         let extent = vec2(1440., 900.);
-        let orbit = Orbit::frame(&sim, extent.x / extent.y);
+        let orbit = Orbit::frame(&sim, extent);
         for point in [vec2(278., 212.), extent * 0.5, vec2(1347., 677.)] {
             let ray = orbit.ray(point, extent);
             let ndc = orbit
@@ -112,13 +127,24 @@ mod tests {
         for scene in Scene::ALL {
             let sim = Sandbox::new(scene);
             let size = sim.grid.dim.as_vec3();
-            for aspect in [0.75, 1.6, 2.4] {
-                let orbit = Orbit::frame(&sim, aspect);
+            for extent in [
+                vec2(780., 440.),
+                vec2(1028., 749.),
+                vec2(900., 1200.),
+                vec2(1280., 800.),
+                vec2(1920., 800.),
+            ] {
+                let aspect = extent.x / extent.y;
+                let orbit = Orbit::frame(&sim, extent);
                 for x in [-0.5, 0.5] {
                     for y in [0., 1.] {
                         for z in [-0.5, 0.5] {
                             let ndc = orbit.view_proj(aspect).project_point3(size * vec3(x, y, z));
-                            assert!(ndc.x.abs() <= 0.851 && ndc.y.abs() <= 0.761);
+                            assert!(
+                                ndc.x.abs() <= 0.851
+                                    && ndc.y.abs() <= crate::ui::vertical_fit(extent.y) + 0.001
+                                    && ndc.z.abs() < 1.
+                            );
                         }
                     }
                 }

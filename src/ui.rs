@@ -14,6 +14,10 @@ const HOVER: Tint = [0.178, 0.195, 0.211, 1.];
 const ACCENT: Tint = [0.992, 0.752, 0.330, 1.];
 const TOP: f32 = 56.;
 const FOOT: f32 = 68.;
+
+pub fn vertical_fit(height: f32) -> f32 {
+    (1. - 2. * (FOOT.max(TOP) + 10.) / height).clamp(0.5, 0.76)
+}
 pub const SPEEDS: [f32; 4] = [1., 0.5, 0.25, 0.1];
 
 type Rect = [f32; 4];
@@ -23,6 +27,7 @@ pub enum Action {
     View,
     None,
     Choose(Scene),
+    Browse,
     Pause,
     Reset,
     Step,
@@ -43,6 +48,7 @@ pub struct Status {
     pub speed: usize,
     pub fps: u32,
     pub show_help: bool,
+    pub browsing: Option<Scene>,
     pub hidden: bool,
 }
 
@@ -54,12 +60,63 @@ fn thousands(n: usize) -> String {
     if n < 1000 {
         n.to_string()
     } else {
-        format!("{},{:03}", n / 1000, n % 1000)
+        format!("{},{:03}", thousands(n / 1000), n % 1000)
     }
 }
 
 pub fn scale(extent: Vec2, dpi: f32) -> f32 {
     dpi.min(extent.x / 780.).min(extent.y / 440.).max(0.01)
+}
+
+const ICON: usize = 36;
+
+// Build small elevation silhouettes once from the actual block grids. Only
+// the row runs and the block counts survive, not twelve spare sandboxes.
+struct Preview {
+    count: usize,
+    runs: Vec<[f32; 3]>,
+}
+
+impl Preview {
+    fn build(scene: Scene) -> Self {
+        let grid = scene.build();
+        let mut raster = [[false; ICON]; ICON];
+        let [w, h, d] = grid.dim.to_array().map(|v| v as usize);
+        let span = w.max(h);
+        let (ox, oy) = ((span - w) / 2, (span - h) / 2);
+        let mut count = 0;
+        for (i, row) in grid.cells().chunks_exact(w).enumerate() {
+            let y = (oy + i / d) * ICON / span;
+            for (x, &v) in row.iter().enumerate() {
+                if v == 0 {
+                    continue;
+                }
+                count += 1;
+                raster[ICON - y - 1][(ox + x) * ICON / span] = true;
+            }
+        }
+        let mut runs = Vec::new();
+        for (y, row) in raster.iter().enumerate() {
+            let mut x = 0;
+            while x < ICON {
+                if row[x] {
+                    let start = x;
+                    while x < ICON && row[x] {
+                        x += 1;
+                    }
+                    runs.push([start as f32, y as f32, (x - start) as f32]);
+                } else {
+                    x += 1;
+                }
+            }
+        }
+        Self { count, runs }
+    }
+}
+
+fn previews() -> &'static [Preview; Scene::ALL.len()] {
+    static SET: std::sync::OnceLock<[Preview; Scene::ALL.len()]> = std::sync::OnceLock::new();
+    SET.get_or_init(|| Scene::ALL.map(Preview::build))
 }
 
 pub struct Hud {
@@ -134,23 +191,42 @@ impl Hud {
         let mut x = if compact { 56. } else { 152. };
         self.paint.rect(x, 15., 1., 26., LINE);
         x += if compact { 6. } else { 17. };
-        for scene in Scene::ALL {
-            let label = scene.name();
-            let full = self.paint.width(label, 14., true) + if compact { 23. } else { 34. };
-            let selected = s.scene == scene;
-            let hover = self.button([x, 10., full, 36.], Action::Choose(scene), p);
-            self.paint.centered(
-                label,
-                x + full * 0.5,
-                27.,
-                14.,
-                true,
-                if hover || selected { PAPER } else { QUIET },
-            );
-            if selected {
-                self.paint.rect(x + 11., TOP - 3., full - 22., 3., ACCENT);
+        self.button([x, 10., 100., 36.], Action::Browse, p);
+        for i in 0..2 {
+            for j in 0..2 {
+                self.paint
+                    .rect(x + 11. + i as f32 * 8., 21. + j as f32 * 8., 6., 6., QUIET);
             }
-            x += full + if compact { 0. } else { 3. };
+        }
+        self.paint.text("Scenes", x + 34., 27., 14., true, PAPER);
+        self.paint.line([x + 84., 26.], [x + 88., 30.], 1.6, QUIET);
+        self.paint.line([x + 88., 30.], [x + 92., 26.], 1.6, QUIET);
+        x += if compact { 104. } else { 116. };
+        let width = if compact { 122. } else { 142. };
+        self.button([x + 35., 10., width, 36.], Action::Browse, p);
+        self.paint.centered(
+            s.scene.name(),
+            x + 35. + width * 0.5,
+            27.,
+            14.,
+            true,
+            ACCENT,
+        );
+        for (origin, step) in [(x, -1), (x + width + 35., 1)] {
+            self.button(
+                [origin, 10., 35., 36.],
+                Action::Choose(s.scene.offset(step)),
+                p,
+            );
+            let dx = step as f32 * 2.5;
+            for v in [-1., 1.] {
+                self.paint.line(
+                    [origin + 17.5 - dx, 28. + v * 5.],
+                    [origin + 17.5 + dx, 28.],
+                    1.7,
+                    QUIET,
+                );
+            }
         }
 
         let q = w - 34.;
@@ -292,6 +368,78 @@ impl Hud {
         }
     }
 
+    fn browser(&mut self, extent: Vec2, mouse: Vec2, current: Scene, focus: Scene) {
+        let (w, h) = (742., 390.);
+        let x = ((extent.x - w) * 0.5).floor();
+        let y = ((extent.y - h) * 0.5).floor();
+        self.hits
+            .push((Action::Browse, [0., 0., extent.x, extent.y]));
+        self.hits.push((Action::None, [x, y, w, h]));
+        self.paint
+            .rect(0., 0., extent.x, extent.y, [0.035, 0.04, 0.05, 0.45]);
+        self.paint.pill([x, y, w, h], 10., BAR);
+        self.paint
+            .text("Scenes", x + 24., y + 31., 19., true, PAPER);
+        self.paint.text(
+            "Switching scenes resets the simulation.",
+            x + 111.,
+            y + 32.,
+            13.,
+            false,
+            QUIET,
+        );
+        self.button([x + w - 54., y + 13., 36., 36.], Action::Browse, mouse);
+        self.paint
+            .centered("×", x + w - 36., y + 30., 23., false, PAPER);
+        self.paint.rect(x + 24., y + 59., w - 48., 1., LINE);
+        let previews = previews();
+        for (i, label) in ["Classics", "High-rises", "Structures"].iter().enumerate() {
+            let left = x + 24. + i as f32 * 235.;
+            self.paint.text(label, left, y + 84., 13., true, QUIET);
+            for row in 0..4 {
+                let index = i * 4 + row;
+                let scene = Scene::ALL[index];
+                let preview = &previews[index];
+                let top = y + 103. + row as f32 * 67.;
+                let r = [left, top, 224., 60.];
+                self.hits.push((Action::Choose(scene), r));
+                let hover = contains(r, mouse);
+                let selected = scene == current;
+                let fill = if hover || scene == focus {
+                    HOVER
+                } else {
+                    [0.133, 0.147, 0.161, 1.]
+                };
+                self.paint.pill(r, 5., fill);
+                if scene == focus {
+                    self.paint.rect(left, top + 7., 2., 46., ACCENT);
+                }
+                let tint = if selected {
+                    ACCENT
+                } else if hover {
+                    PAPER
+                } else {
+                    QUIET
+                };
+                for &[u, v, length] in &preview.runs {
+                    self.paint
+                        .rect(left + 13. + u, top + 12. + v, length, 1., tint);
+                }
+                self.paint.text(
+                    scene.name(),
+                    left + 62.,
+                    top + 19.,
+                    15.,
+                    true,
+                    if selected { ACCENT } else { PAPER },
+                );
+                let n = format!("{} blocks", thousands(preview.count));
+                self.paint
+                    .text(&n, left + 62., top + 41., 12., false, QUIET);
+            }
+        }
+    }
+
     fn help(&mut self, extent: Vec2, mouse: Vec2) {
         let w = 486.;
         let h = 384.;
@@ -316,7 +464,7 @@ impl Hud {
             ("Change sphere size", "[ and ]"),
             ("Pause / advance one step", "Space / period"),
             ("Change speed", "T"),
-            ("Switch scene", "1 to 4"),
+            ("Choose / cycle scenes", "S / Page Up or Down"),
             ("Reset / reframe view", "R / F"),
             ("Hide controls / show this guide", "H / ?"),
         ]
@@ -349,7 +497,9 @@ impl Hud {
             self.header(s, extent.x, mouse);
             self.footer(s, extent, mouse);
         }
-        if s.show_help {
+        if let Some(focus) = s.browsing {
+            self.browser(extent, mouse, s.scene, focus);
+        } else if s.show_help {
             self.help(extent, mouse);
         }
         self.paint.submit(ctx, extent, target);
@@ -360,6 +510,16 @@ impl Hud {
 mod tests {
     use super::*;
     #[test]
+    fn browser_previews_match_their_scenes_and_fit_one_draw() {
+        let mut total = 0;
+        for (scene, preview) in Scene::ALL.into_iter().zip(previews()) {
+            assert_eq!(preview.count, scene.build().count());
+            assert!(!preview.runs.is_empty());
+            total += preview.runs.len();
+        }
+        assert!(total < 1400, "too many preview strokes: {total}");
+    }
+    #[test]
     fn layout_keeps_a_minimum_logical_area() {
         for (w, h, dpi) in [(1440., 900., 1.), (1200., 800., 2.), (660., 400., 1.)] {
             let size = vec2(w, h);
@@ -367,5 +527,6 @@ mod tests {
             assert!(logical.x >= 779.9 && logical.y >= 439.9);
         }
         assert_eq!(thousands(189390), "189,390");
+        assert_eq!(thousands(1_234_567), "1,234,567");
     }
 }

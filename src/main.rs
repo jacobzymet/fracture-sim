@@ -47,13 +47,9 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Options>, Stri
             }
             "--screenshot" => opt.screenshot = Some(args.next().ok_or_else(missing)?),
             "--scene" => {
-                opt.scene = match args.next().ok_or_else(missing)?.as_str() {
-                    "atrium" | "1" => Scene::Atrium,
-                    "viaduct" | "2" => Scene::Span,
-                    "wall" | "3" => Scene::Wall,
-                    "terraces" | "4" => Scene::District,
-                    _ => return Err("Scene must be atrium, viaduct, wall, or terraces".into()),
-                };
+                let name = args.next().ok_or_else(missing)?;
+                opt.scene = Scene::parse(&name)
+                    .ok_or_else(|| format!("Unknown scene '{name}'. Try --help."))?;
             }
             "--demo" => opt.demo = true,
             "--clean" => opt.clean = true,
@@ -80,7 +76,8 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Options>, Stri
                 }
             }
             "--help" | "-h" => {
-                println!("Physics Destruction Sim\n  --scene atrium|viaduct|wall|terraces\n  --window 1280x800\n  --clean (hide controls)\n  --demo [--ticks N] (start after an example impact)\n  --screenshot PATH.png (draw one frame, save and exit)\n  --offscreen (write a fixed-size framebuffer with --screenshot)\n  --smoke (exercise every preset without a display)");
+                let ids = Scene::ALL.map(|s| s.id()).join("|");
+                println!("Physics Destruction Sim\n  --scene {ids}\n  --window 1280x800\n  --clean (hide controls)\n  --demo [--ticks N] (start after an example impact)\n  --screenshot PATH.png (draw one frame, save and exit)\n  --offscreen (write a fixed-size framebuffer with --screenshot)\n  --smoke (exercise every preset without a display)");
                 return Ok(None);
             }
             _ if a.starts_with("-psn_") => {} // Some macOS launch services provide a process serial.
@@ -118,6 +115,7 @@ struct App {
     speed: usize,
     paused: bool,
     help: bool,
+    browsing: Option<Scene>,
     hidden: bool,
     radius: f32,
     drag: Drag,
@@ -137,17 +135,12 @@ fn scale() -> f32 {
 fn extent() -> Vec2 {
     physical() / scale()
 }
-fn aspect() -> f32 {
-    let e = physical();
-    e.x / e.y
-}
-
 impl App {
-    fn new(opt: Options, mut ctx: Box<Context>, aspect_ratio: f32) -> Self {
+    fn new(opt: Options, mut ctx: Box<Context>, viewport: Vec2) -> Self {
         let renderer = Renderer::new(ctx.as_mut());
         let hud = Hud::new(ctx.as_mut());
         let mut game = Sandbox::new(opt.scene);
-        let camera = Orbit::frame(&game, aspect_ratio);
+        let camera = Orbit::frame(&game, viewport);
         if opt.demo {
             game.example_launch();
             for _ in 0..opt.ticks {
@@ -174,6 +167,7 @@ impl App {
             speed: 0,
             paused: false,
             help: false,
+            browsing: None,
             hidden: opt.clean,
             radius: DEFAULT_SIZE,
             drag: Drag::Idle,
@@ -185,6 +179,11 @@ impl App {
     }
 
     fn draw_to(&mut self, size: Vec2, target: Option<RenderPass>) {
+        // Refit on DPI changes and window resizes until the user takes
+        // camera control. A deliberate close-up must survive resizing.
+        if self.camera.fitted.is_some_and(|v| v != size) {
+            self.camera = Orbit::frame(&self.game, size);
+        }
         self.renderer.draw(
             self.ctx.as_mut(),
             &self.game,
@@ -200,6 +199,7 @@ impl App {
             speed: self.speed,
             fps: self.fps,
             show_help: self.help,
+            browsing: self.browsing,
             hidden: self.hidden,
         };
         self.hud
@@ -231,10 +231,22 @@ impl App {
 
     fn action(&mut self, action: Action) {
         match action {
+            Action::Browse => {
+                self.browsing = if self.browsing.is_some() {
+                    None
+                } else {
+                    Some(self.game.scene)
+                };
+                self.drag = Drag::Idle;
+                self.arrow = [false; 4];
+                self.help = false;
+            }
             Action::Choose(scene) => {
+                self.browsing = None;
+                self.drag = Drag::Idle;
                 if scene != self.game.scene {
                     self.game = Sandbox::new(scene);
-                    self.camera = Orbit::frame(&self.game, aspect());
+                    self.camera = Orbit::frame(&self.game, extent());
                     self.renderer.invalidate();
                     self.accumulator = 0.;
                 }
@@ -255,7 +267,7 @@ impl App {
                 self.accumulator = 0.;
             }
             Action::Frame => {
-                self.camera = Orbit::frame(&self.game, aspect());
+                self.camera = Orbit::frame(&self.game, extent());
             }
             Action::Size => {
                 self.radius = self.hud.size_at(self.mouse.x);
@@ -264,6 +276,7 @@ impl App {
             Action::Smaller => self.radius = (self.radius - 0.25).max(MIN_SIZE),
             Action::Bigger => self.radius = (self.radius + 0.25).min(MAX_SIZE),
             Action::Help => {
+                self.browsing = None;
                 self.help = !self.help;
                 self.drag = Drag::Idle;
             }
@@ -280,7 +293,9 @@ impl App {
         let entry = ((lo - eye) / direction)
             .min((hi - eye) / direction)
             .max_element();
-        let advance = (entry - 13.).max(0.).min(self.camera.distance * 0.72);
+        let advance = (entry - 13.)
+            .max(0.)
+            .min((self.camera.distance - 48.).max(self.camera.distance * 0.72));
         let origin = eye + direction * advance;
         if origin.is_finite() && direction != Vec3::ZERO {
             self.game.launch(origin, direction, self.radius);
@@ -323,7 +338,7 @@ impl EventHandler for App {
         let now = Instant::now();
         let dt = now.duration_since(self.previous).as_secs_f32().min(0.1);
         self.previous = now;
-        if self.help || self.screenshot.is_some() {
+        if self.help || self.browsing.is_some() || self.screenshot.is_some() {
             return;
         }
         if self.arrow.iter().any(|&v| v) {
@@ -381,7 +396,7 @@ impl EventHandler for App {
             if btn == MouseButton::Left {
                 self.action(action);
             }
-        } else if !self.help {
+        } else if !self.help && self.browsing.is_none() {
             self.drag = match btn {
                 MouseButton::Middle => Drag::Pan,
                 MouseButton::Left | MouseButton::Right if self.shift => Drag::Pan,
@@ -396,6 +411,7 @@ impl EventHandler for App {
         if let Drag::Pending(start) = self.drag {
             if btn == MouseButton::Left
                 && !self.help
+                && self.browsing.is_none()
                 && self.hud.hit(self.mouse) == Action::View
                 && start.distance_squared(self.mouse) <= 16.
             {
@@ -405,7 +421,7 @@ impl EventHandler for App {
         self.drag = Drag::Idle;
     }
     fn mouse_wheel_event(&mut self, _: f32, y: f32) {
-        if self.help {
+        if self.help || self.browsing.is_some() {
             return;
         }
         let ticks = if cfg!(target_os = "windows") {
@@ -425,7 +441,9 @@ impl EventHandler for App {
         use KeyCode::*;
         self.shift = mods.shift || matches!(key, LeftShift | RightShift);
         if key == Escape {
-            if self.help {
+            if self.browsing.is_some() {
+                self.action(Action::Browse);
+            } else if self.help {
                 self.action(Action::Help);
             } else {
                 self.hidden = false;
@@ -440,6 +458,28 @@ impl EventHandler for App {
         if self.help {
             return;
         }
+        if key == S && !repeat {
+            self.action(Action::Browse);
+            return;
+        }
+        if !repeat {
+            let shortcuts = [Key1, Key2, Key3, Key4, Key5, Key6, Key7, Key8, Key9, Key0];
+            if let Some(i) = shortcuts.iter().position(|&k| k == key) {
+                self.action(Action::Choose(Scene::ALL[i]));
+                return;
+            }
+        }
+        if let Some(focus) = self.browsing {
+            match key {
+                Left => self.browsing = Some(focus.offset(-4)),
+                Right => self.browsing = Some(focus.offset(4)),
+                Up => self.browsing = Some(focus.offset(-1)),
+                Down => self.browsing = Some(focus.offset(1)),
+                Enter | KpEnter if !repeat => self.action(Action::Choose(focus)),
+                _ => {}
+            }
+            return;
+        }
         match key {
             Left => self.arrow[0] = true,
             Right => self.arrow[1] = true,
@@ -450,10 +490,8 @@ impl EventHandler for App {
             Equal | KpAdd => self.camera.zoom(1.),
             Minus | KpSubtract => self.camera.zoom(-1.),
             _ if repeat => {}
-            Key1 => self.action(Action::Choose(Scene::Atrium)),
-            Key2 => self.action(Action::Choose(Scene::Span)),
-            Key3 => self.action(Action::Choose(Scene::Wall)),
-            Key4 => self.action(Action::Choose(Scene::District)),
+            PageUp => self.action(Action::Choose(self.game.scene.offset(-1))),
+            PageDown => self.action(Action::Choose(self.game.scene.offset(1))),
             Space => self.action(Action::Pause),
             Period => self.action(Action::Step),
             T => self.action(Action::Speed),
@@ -524,6 +562,6 @@ fn main() {
         ..Default::default()
     };
     start(conf, move || {
-        Box::new(App::new(opt, window::new_rendering_backend(), aspect()))
+        Box::new(App::new(opt, window::new_rendering_backend(), extent()))
     });
 }

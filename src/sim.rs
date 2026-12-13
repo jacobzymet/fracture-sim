@@ -58,7 +58,7 @@ pub struct Sandbox {
     impulses: ImpulseJointSet,
     joints: MultibodyJointSet,
     ccd: CCDSolver,
-    anchored: Option<ColliderHandle>,
+    anchored: Vec<Option<ColliderHandle>>,
     balls: Vec<Ball>,
     rubble: Vec<Rubble>,
 }
@@ -70,6 +70,7 @@ impl Sandbox {
             total: grid.count(),
             ..Stats::default()
         };
+        let groups = grid.group_count();
         let mut sim = Self {
             scene,
             grid,
@@ -88,7 +89,7 @@ impl Sandbox {
             impulses: ImpulseJointSet::new(),
             joints: MultibodyJointSet::new(),
             ccd: CCDSolver::new(),
-            anchored: None,
+            anchored: vec![None; groups],
             balls: Vec::new(),
             rubble: Vec::new(),
         };
@@ -97,18 +98,20 @@ impl Sandbox {
                 .friction(0.92)
                 .restitution(0.08),
         );
-        sim.rebuild_anchored();
+        for group in 0..groups {
+            sim.rebuild_anchored(group);
+        }
         sim
     }
 
-    fn rebuild_anchored(&mut self) {
-        if let Some(old) = self.anchored.take() {
+    fn rebuild_anchored(&mut self, index: usize) {
+        if let Some(old) = self.anchored[index].take() {
             self.colliders
                 .remove(old, &mut self.islands, &mut self.bodies, true);
         }
         let shapes: Vec<_> = self
             .grid
-            .anchored_boxes()
+            .collision_group(index)
             .into_iter()
             .map(|b| {
                 let c = b.center(self.grid.origin);
@@ -120,7 +123,7 @@ impl Sandbox {
             })
             .collect();
         if !shapes.is_empty() {
-            self.anchored = Some(
+            self.anchored[index] = Some(
                 self.colliders
                     .insert(ColliderBuilder::compound(shapes).friction(0.85)),
             );
@@ -219,7 +222,9 @@ impl Sandbox {
         if cut.hit.is_empty() {
             return false;
         }
-        self.rebuild_anchored();
+        for group in cut.changed {
+            self.rebuild_anchored(group);
+        }
         for b in cut.hit {
             self.stats.broken += b.count();
             self.release(b, center, impulse, true);
@@ -354,6 +359,14 @@ impl Sandbox {
         // Reproducible shot through a solid part of each synthetic preset.
         let d = self.grid.dim.as_vec3();
         let p = match self.scene {
+            Scene::Tower => vec3(3., 108., 18.),
+            Scene::Spire => vec3(1., 84., 28.),
+            Scene::Skybridges => vec3(0., 80., 6.),
+            Scene::Skyline => vec3(0., 64., 92.),
+            Scene::Aqueduct => vec3(0., 37., 8.),
+            Scene::Hangar => vec3(0., 70., 52.),
+            Scene::Rotunda => vec3(0., 27., 62.),
+            Scene::Balance => vec3(0., 15., 1.),
             Scene::Wall => vec3(0., 15., 0.),
             Scene::Span => vec3(-10.5, 13., 4.),
             Scene::Atrium | Scene::District => vec3(-6.5, 6., d.z * 0.5 - 3.),
@@ -408,6 +421,18 @@ mod tests {
         let mut lower: f32 = 0.;
         game.for_rubble(|_, pos, _| lower = lower.max(pos.y));
         assert!(lower < upper);
+    }
+
+    #[test]
+    fn balance_example_releases_the_stack_and_preserves_all_cells() {
+        let mut sim = Sandbox::new(Scene::Balance);
+        sim.example_launch();
+        for _ in 0..135 {
+            sim.advance();
+        }
+        assert!(sim.stats.unsupported * 10 > sim.stats.total * 9);
+        assert_eq!(sim.stats.retired, 0);
+        sim.validate();
     }
 
     #[test]

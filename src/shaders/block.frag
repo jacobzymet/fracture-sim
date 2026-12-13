@@ -69,7 +69,9 @@ void main() {
         vec2 p = world.xz;
         vec2 pixel = max(fwidth(p), vec2(0.001));
         vec2 joint = abs(fract((p + 6.0) / 12.0) - 0.5) * 12.0;
-        float seam = max(stripe(joint.x,0.032,pixel.x),stripe(joint.y,0.032,pixel.y));
+        vec2 seamWeight = min(vec2(1.0),0.34 / pixel);
+        float seam = max(stripe(joint.x,0.032,pixel.x)*seamWeight.x,
+                         stripe(joint.y,0.032,pixel.y)*seamWeight.y);
         weather = materialNoise(p * 0.21) * 0.05 + materialNoise(p * 0.054) * 0.065;
         albedo = vec3(0.607,0.600,0.562) * (0.965 + weather - 0.21 * seam);
         float edge = max(abs(p.x) - Lot.x, abs(p.y) - Lot.y);
@@ -79,7 +81,7 @@ void main() {
         paint = max(paint, marks * stripe(edge - 8.2, 0.11, max(pixel.x, pixel.y)));
         albedo = mix(albedo, vec3(0.88,0.71,0.39), paint * (0.54 + weather));
         albedo += 0.035 * grain;
-    } else if (kind < 3.5) {
+    } else if (kind < 3.5 || kind > 4.5) {
         vec2 coord = world.xy * abs(n.z) + world.xz * abs(n.y) + world.zy * abs(n.x);
         weather = materialNoise(coord * 0.58) * 0.055 + materialNoise(coord * 0.12) * 0.075;
         vec2 px = max(fwidth(uv), vec2(0.0001));
@@ -94,6 +96,16 @@ void main() {
         float tone = kind < 2.5 ? hash(cell.xz + cell.y * vec2(45.0,83.0)) : hash(floor(uv));
         albedo = vec3(0.745,0.730,0.686) * (shade + 0.09 * (tone-0.5) + weather - 0.070);
         if (kind > 1.5 && kind < 2.5) albedo *= vec3(0.80,0.81,0.82);
+        if (kind > 4.5) {
+            // Smoked cladding. Restrained floor-to-floor variation and a
+            // broad reflected sky band keep tall facades legible at distance.
+            vec3 reflected = reflect(-view,n);
+            float sky = smoothstep(-0.68,0.20,reflected.y);
+            float floorTone = hash(vec2(floor(world.y / 8.0),floor((world.x+world.z)/9.0)));
+            albedo = mix(vec3(0.28,0.34,0.37),vec3(0.56,0.66,0.70),sky)
+                   * (0.91 + 0.15 * floorTone + 0.04 * tone);
+            shine = 0.10 * pow(1.0 - abs(dot(n,view)),3.0);
+        }
         albedo *= 1.0 - 0.37 * joint + 0.065 * bevel;
         ao = 0.80 + 0.20 * smoothstep(0.0, 2.1, world.y);
         albedo += 0.036 * grain;
@@ -108,5 +120,6 @@ void main() {
     ambient *= 0.78 + 0.22 * sun;
     vec3 lit = albedo * (ambient * ao + vec3(0.645,0.588,0.506) * cosine * sun) + shine;
     float fog = smoothstep(Lot.z * 1.07, Lot.z * 3.1, distanceToEye);
+    fog = max(fog,smoothstep(1350.0,1840.0,distanceToEye));
     color = vec4(mix(lit, vec3(0.792,0.827,0.841),fog),1.0);
 }

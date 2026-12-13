@@ -144,7 +144,7 @@ mod apple {
         let w = opt.width as u32;
         let h = opt.height as u32;
         let ctx = Box::new(miniquad::GlContext::new());
-        let mut app = crate::App::new(opt, ctx, w as f32 / h as f32);
+        let mut app = crate::App::new(opt, ctx, glam::vec2(w as f32, h as f32));
         app.capture_offscreen(w, h)
     }
 }
