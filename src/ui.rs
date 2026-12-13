@@ -313,7 +313,7 @@ impl Hud {
             } else if s.first_person {
                 "Click to look around"
             } else {
-                "WASD to move"
+                "WASD to fly"
             };
             self.paint
                 .text(hint, mode_x + button_w + 8., 27., 13., false, QUIET);
@@ -425,7 +425,7 @@ impl Hud {
         let end = 20. + 3. * rail + 2. * gap;
         if x - end > 230. {
             let hint = if s.captured {
-                "WASD move   ·   Q / E down / up"
+                "W / S follow view   ·   Q / E lift"
             } else if s.first_person {
                 "Click in view to resume"
             } else {
@@ -588,8 +588,8 @@ impl Hud {
         for (i, (name, key)) in [
             ("Launch a sphere", "Click"),
             ("Orbit / first person", "V"),
-            ("Move / faster", "W A S D / Shift"),
-            ("Descend / ascend", "Q / E"),
+            ("Fly along view / strafe", "W S / A D"),
+            ("Down / up / faster", "Q / E / Shift"),
             ("Release mouse / resume", "Esc / click in view"),
             ("Orbit / pan", "Drag / Shift + drag"),
             ("Zoom in orbit", "Scroll or + / −"),

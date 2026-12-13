@@ -1,6 +1,6 @@
 # Fracture guide
 
-A native 3D block sandbox for Windows and macOS. Walk between towers or orbit the scene, launch a sphere from your viewpoint, and slow time to watch the pieces fall and collide. Everything runs locally. There is no server, login, or runtime asset download.
+A native 3D block sandbox for Windows and macOS. Fly between towers or orbit the scene, launch a sphere from your viewpoint, and slow time to watch the pieces fall and collide. Everything runs locally. There is no server, login, or runtime asset download.
 
 ## Run
 
@@ -22,7 +22,7 @@ Open **Scenes** or press `Tab`. Try **Screen wall** for a first impact, **Balanc
 | --- | --- |
 | Launch from your viewpoint | Click in the orbit view, or click while looking around in first person |
 | First person / orbit | `V` or the camera button in the header |
-| Move and look around | `W` / `A` / `S` / `D` and mouse. Movement keys enter first person automatically. |
+| Fly where you look | `W` moves along your view, including up and down. `S` reverses it. `A` / `D` strafe horizontally. |
 | Descend / ascend · move faster | `Q` / `E` · hold `Shift` |
 | Free the cursor / resume mouse look | `Esc` or right-click · click the view to resume |
 | Orbit | Drag with the left or right button, or use the arrow keys |
@@ -41,6 +41,8 @@ Open **Scenes** or press `Tab`. Try **Screen wall** for a first impact, **Balanc
 | Jump to the first ten scenes | `1`–`9`, then `0` for Vaulted hall |
 | Hide / restore interface | `H` |
 | Open controls | `?` or `F1` · `Esc` to close |
+
+Movement keys enter first person automatically. Look up and hold `W` to climb, or look down and hold `W` to descend. Release the keys to hover. You can fly over a building or through a large enough opening, but not through intact blocks or below ground.
 
 Speed and Weight are independent game multipliers for the **next** sphere. Click, drag or scroll on any slider. `T` changes the flow of time, not the speed of a new launch. You can move the camera while paused. A launch while paused waits for the next step or resume. Opening either the controls guide or scene picker temporarily stops the simulation. Switching scenes starts a fresh sandbox, keeping your sphere settings, time scale and pause setting.
 

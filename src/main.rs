@@ -299,10 +299,10 @@ impl App {
                 self.browsing = None;
                 self.drag = Drag::Idle;
                 if scene != self.game.scene || self.selection != self.game.detail {
-                    let was_walk = self.camera.first_person();
+                    let was_flying = self.camera.first_person();
                     self.game = Sandbox::with_detail(scene, self.selection);
                     self.camera = Orbit::frame(&self.game, extent());
-                    if was_walk {
+                    if was_flying {
                         self.camera.toggle(&self.game);
                     }
                     self.renderer.invalidate();
@@ -321,7 +321,7 @@ impl App {
             Action::Speed => self.speed = (self.speed + 1) % SPEEDS.len(),
             Action::Reset => {
                 self.game = Sandbox::with_detail(self.game.scene, self.game.detail);
-                // A reset can rebuild blocks around a camera that walked
+                // A reset can rebuild blocks around a camera that flew
                 // through a previous opening. Never leave the viewer trapped.
                 let eye = self.camera.eye();
                 if self.camera.first_person() && self.game.contact(eye, eye, 0.8).is_some() {
@@ -407,7 +407,7 @@ impl EventHandler for App {
                 * dt
                 * if self.shift { 90. } else { 30. };
             if move_by != Vec3::ZERO {
-                self.camera.walk(move_by, &self.game);
+                self.camera.fly(move_by, &self.game);
             }
         }
         if self.arrow.iter().any(|&v| v) {

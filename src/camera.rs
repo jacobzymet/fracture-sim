@@ -6,7 +6,7 @@ pub const NEAR: f32 = 0.6;
 pub const FAR: f32 = 2600.;
 
 #[derive(Clone, Copy)]
-struct Walk {
+struct Flight {
     eye: Vec3,
     yaw: f32,
     pitch: f32,
@@ -19,7 +19,7 @@ pub struct Orbit {
     pub pitch: f32,
     pub distance: f32,
     home: f32,
-    walk: Option<Walk>,
+    flight: Option<Flight>,
     pub fitted: Option<Vec2>,
 }
 
@@ -49,7 +49,7 @@ impl Orbit {
             pitch,
             distance: 1.,
             home: 1.,
-            walk: None,
+            flight: None,
             fitted: Some(extent),
         };
         let out = orbit.out();
@@ -72,32 +72,42 @@ impl Orbit {
         orbit
     }
     pub fn first_person(&self) -> bool {
-        self.walk.is_some()
+        self.flight.is_some()
     }
     pub fn toggle(&mut self, game: &Sandbox) {
-        if self.walk.is_some() {
-            self.walk = None;
+        if self.flight.is_some() {
+            self.flight = None;
             return;
         }
         let dim = game.dimensions();
         let setback = (dim.y * 0.63).clamp(31., 128.);
-        self.walk = Some(Walk {
+        self.flight = Some(Flight {
             eye: vec3(0., 6., dim.z * 0.5 + setback),
             yaw: 0.,
             pitch: -((dim.y * 0.40 - 6.) / setback).atan().clamp(0.08, 0.58),
         });
     }
-    pub fn walk(&mut self, move_by: Vec3, game: &Sandbox) {
-        let Some(view) = &mut self.walk else { return };
-        let forward = vec3(-view.yaw.sin(), 0., -view.yaw.cos());
-        let right = forward.cross(Vec3::Y);
-        let movement = right * move_by.x + Vec3::Y * move_by.y + forward * move_by.z;
+    pub fn fly(&mut self, move_by: Vec3, game: &Sandbox) {
+        // The view ray is the forward axis, including pitch. Strafing
+        // remains level, and the explicit lift keys stay world-vertical.
+        let forward = -self.out();
+        let Some(view) = &mut self.flight else { return };
+        if move_by == Vec3::ZERO {
+            return;
+        }
+        let right = forward.cross(Vec3::Y).normalize();
+        // Near vertical, lift and forward can point the same way.
+        // Keep the same speed limit instead of accelerating diagonally.
+        let movement = (right * move_by.x + Vec3::Y * move_by.y + forward * move_by.z)
+            .clamp_length_max(move_by.length());
         // Sweep camera clearance along each axis. Sliding along an occupied
         // surface remains possible without passing through it.
         for axis in 0..3 {
             let mut end = view.eye;
             end[axis] += movement[axis];
-            end = end.clamp(vec3(-540., 3., -540.), vec3(540., 460., 540.));
+            // Keep the near plane above ground and the play area inside
+            // the far plane. There is no gravity or return-to-ground force.
+            end = end.clamp(vec3(-900., 0.8, -900.), vec3(900., 1200., 900.));
             if end != view.eye && game.contact(view.eye, end, 0.8).is_none() {
                 view.eye = end;
             }
@@ -105,13 +115,13 @@ impl Orbit {
     }
     pub fn out(&self) -> Vec3 {
         let (yaw, pitch) = self
-            .walk
+            .flight
             .map_or((self.yaw, self.pitch), |v| (v.yaw, v.pitch));
         let (s, c) = pitch.sin_cos();
         vec3(c * yaw.sin(), s, c * yaw.cos())
     }
     pub fn eye(&self) -> Vec3 {
-        self.walk
+        self.flight
             .map_or_else(|| self.focus + self.out() * self.distance, |view| view.eye)
     }
     fn fov(&self) -> f32 {
@@ -135,7 +145,7 @@ impl Orbit {
         (-out + (right * ndc.x * (extent.x / extent.y) + up * ndc.y) * tangent).normalize()
     }
     pub fn rotate(&mut self, delta: Vec2) {
-        if let Some(view) = &mut self.walk {
+        if let Some(view) = &mut self.flight {
             view.yaw = (view.yaw - delta.x * 0.0027).rem_euclid(std::f32::consts::TAU);
             view.pitch = (view.pitch + delta.y * 0.0027).clamp(-1.54, 1.54);
             return;
@@ -172,20 +182,73 @@ mod tests {
         let mut view = Orbit::frame(&sim, extent);
         let orbit = view.eye();
         view.toggle(&sim);
+        // A level approach must stop at the wall rather than flying over it.
+        view.flight.as_mut().unwrap().pitch = 0.;
         let start = view.eye();
-        view.walk(vec3(0., 0., 10.), &sim);
+        view.fly(vec3(0., 0., 10.), &sim);
         assert!(view.eye().z < start.z - 9.);
         for _ in 0..80 {
-            view.walk(vec3(0., 0., 1.), &sim);
+            view.fly(vec3(0., 0., 1.), &sim);
         }
         assert!(view.eye().z >= 2.);
         let before = view.eye();
         view.rotate(vec2(190., -140.));
         assert!(view.eye() == before && view.ray(extent * 0.5, extent).x > 0.3);
-        view.walk(vec3(1., 9., 0.), &sim);
+        view.fly(vec3(1., 9., 0.), &sim);
         assert!(view.eye().y > before.y + 8.);
         view.toggle(&sim);
         assert_eq!(orbit, view.eye());
+    }
+
+    #[test]
+    fn flight_follows_full_view_direction_and_hovers_when_released() {
+        let mut sim = Sandbox::new(Scene::Wall);
+        let extent = vec2(1280., 800.);
+        let mut camera = Orbit::frame(&sim, extent);
+        camera.toggle(&sim);
+        camera.rotate(vec2(233., -240.));
+        let start = camera.eye();
+        let forward = camera.ray(extent * 0.5, extent);
+        camera.fly(Vec3::Z * 7., &sim);
+        let climbed = camera.eye();
+        assert!(climbed.y > start.y + 3.);
+        assert!((climbed - start - forward * 7.).length() < 0.0001);
+        for _ in 0..180 {
+            sim.advance();
+            camera.fly(Vec3::ZERO, &sim);
+        }
+        assert_eq!(camera.eye(), climbed);
+        camera.fly(-Vec3::Z * 7., &sim);
+        assert!((camera.eye() - start).length() < 0.0001);
+        camera.rotate(vec2(0., 560.));
+        camera.fly(Vec3::Z * 5., &sim);
+        let descended = camera.eye();
+        assert!(descended.y < start.y - 0.5);
+        camera.fly(Vec3::X * 7., &sim);
+        assert_eq!(camera.eye().y, descended.y);
+        let strafe = camera.eye() - descended;
+        assert!(strafe.dot(camera.out()).abs() < 0.0001);
+        assert!((strafe.length() - 7.).abs() < 0.0001);
+        camera.fly(-Vec3::Y * 100., &sim);
+        assert!((camera.eye().y - 0.8).abs() < 0.0001);
+        camera.fly(Vec3::Y * 8., &sim);
+        assert!((camera.eye().y - 8.8).abs() < 0.0001);
+    }
+
+    #[test]
+    fn steep_flight_stays_speed_limited_and_can_clear_a_structure() {
+        let sim = Sandbox::new(Scene::Wall);
+        let mut camera = Orbit::frame(&sim, vec2(780., 440.));
+        camera.toggle(&sim);
+        camera.rotate(vec2(0., -900.));
+        let start = camera.eye();
+        camera.fly((Vec3::Y + Vec3::Z).normalize() * 5., &sim);
+        assert!((camera.eye().distance(start) - 5.).abs() < 0.001);
+        camera.fly(Vec3::Z * 40., &sim);
+        assert!(camera.eye().y > sim.dimensions().y);
+        camera.flight.as_mut().unwrap().pitch = 0.;
+        camera.fly(Vec3::Z * 60., &sim);
+        assert!(camera.eye().z < -1.);
     }
 
     #[test]
