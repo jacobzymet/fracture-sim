@@ -565,10 +565,7 @@ impl EventHandler for App {
             self.shift = false;
         }
         if self.captured {
-            let [a, d, q, e, w, s] = self.movement.map(|v| if v { 1. } else { 0. });
-            let move_by = Vec3::new(d - a, e - q, w - s).normalize_or_zero()
-                * dt
-                * if self.shift { 90. } else { 30. };
+            let move_by = camera::travel(self.movement, dt, self.shift);
             if move_by != Vec3::ZERO {
                 if let Some(w) = &self.watch {
                     let frame = self.reel.sample(w.position).frame;

@@ -47,7 +47,7 @@ Open **Scenes** or press `Tab`. Each preview is a real view of that scene. Use t
 | Hide / restore interface | `H` |
 | Open controls | `?` or `F1` · `Esc` to close |
 
-Movement keys enter first person automatically. Look up and hold `W` to climb, or look down and hold `W` to descend. Release the keys to hover. You can fly over a building or through a large enough opening, but not through intact blocks or below ground.
+Movement keys enter first person automatically. Look up and hold `W` to climb, or look down and hold `W` to descend. Hold `Shift` to fly 3.25 times as fast. Release the movement keys to hover. You can fly over a building or through a large enough opening, but not through intact blocks or below ground.
 
 Speed and Weight are independent game multipliers for the **next** sphere. Click, drag or scroll on any slider. `T` changes the flow of time, not the speed of a new launch. You can move the camera while paused. A launch while paused waits for the next step or resume. Opening either the controls guide or scene picker temporarily stops the simulation. Switching scenes starts a fresh sandbox, keeping your sphere settings, time scale and pause setting.
 

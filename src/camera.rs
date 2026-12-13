@@ -1,6 +1,17 @@
 use glam::{vec2, vec3, Mat4, Vec2, Vec3};
 use physics_destruction_sim::{grid::Scene, sim::Sandbox};
 
+const FLIGHT_SPEED: f32 = 48.;
+const BOOST: f32 = 3.25;
+
+// Both live and replay use this input path. Movement uses wall-clock time,
+// independent of simulation speed; opposing keys cancel before normalization.
+pub fn travel(keys: [bool; 6], dt: f32, boost: bool) -> Vec3 {
+    let [a, d, q, e, w, s] = keys.map(|v| if v { 1. } else { 0. });
+    let speed = FLIGHT_SPEED * if boost { BOOST } else { 1. };
+    Vec3::new(d - a, e - q, w - s).normalize_or_zero() * (dt * speed)
+}
+
 const FOV: f32 = 34_f32.to_radians();
 pub const NEAR: f32 = 0.6;
 pub const FAR: f32 = 2600.;
@@ -113,8 +124,22 @@ impl Orbit {
             // Keep the near plane above ground and the play area inside
             // the far plane. There is no gravity or return-to-ground force.
             end = end.clamp(vec3(-900., 0.8, -900.), vec3(900., 1200., 900.));
-            if end != view.eye && !blocked(view.eye, end) {
+            if end == view.eye {
+                continue;
+            }
+            if !blocked(view.eye, end) {
                 view.eye = end;
+            } else {
+                // A boosted frame can span many blocks. Reach the clear side
+                // of the surface rather than stopping a whole step short.
+                for _ in 0..8 {
+                    let mid = (view.eye + end) * 0.5;
+                    if blocked(view.eye, mid) {
+                        end = mid;
+                    } else {
+                        view.eye = mid;
+                    }
+                }
             }
         }
     }
@@ -179,6 +204,56 @@ impl Orbit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_and_boosted_flight_cover_the_same_distance_at_different_frame_rates() {
+        let game = Sandbox::new(Scene::Wall);
+        for (boost, distance) in [(false, 48.), (true, 156.)] {
+            for hz in [10, 30, 60, 144] {
+                let mut cam = Orbit::frame(&game, vec2(1280., 800.));
+                cam.toggle(&game);
+                let initial = cam.eye();
+                let mut keys = [false; 6];
+                keys[1] = true; // strafe right
+                for _ in 0..hz {
+                    cam.fly(travel(keys, 1. / hz as f32, boost), &game);
+                }
+                assert!(cam.eye().distance(initial + Vec3::X * distance) < 0.002);
+                let end = cam.eye();
+                cam.fly(travel([false; 6], 0.1, boost), &game);
+                assert_eq!(cam.eye(), end);
+                keys[4] = true;
+                assert!((travel(keys, 1., boost).length() - distance).abs() < 0.0001);
+            }
+        }
+        assert_eq!(travel([true; 6], 0.1, true), Vec3::ZERO);
+    }
+
+    #[test]
+    fn boosted_flight_cannot_cross_a_wall_on_a_long_frame() {
+        let game = Sandbox::with_detail(Scene::Wall, physics_destruction_sim::sim::Detail::Fine);
+        let mut cam = Orbit::frame(&game, vec2(1280., 800.));
+        cam.toggle(&game);
+        cam.flight.as_mut().unwrap().pitch = 0.;
+        let near = game
+            .contact(cam.eye(), cam.eye() - Vec3::Z * 80., 0.8)
+            .unwrap();
+        let step = travel([false, false, false, false, true, false], 0.1, true);
+        for _ in 0..8 {
+            cam.fly(step, &game);
+        }
+        assert!(
+            cam.eye().z >= near.z - 0.001 && cam.eye().distance(near) < 0.3,
+            "eye={:?} coarse contact={near:?}",
+            cam.eye()
+        );
+        assert!(game.contact(cam.eye(), cam.eye(), 0.8).is_none());
+        assert!(game
+            .contact(cam.eye(), cam.eye() - Vec3::Z * 0.07, 0.8)
+            .is_some());
+        cam.fly(Vec3::X * 4., &game);
+        assert!(cam.eye().x > 3.99);
+    }
 
     #[test]
     fn first_person_preserves_orbit_and_respects_solid_blocks() {
