@@ -10,6 +10,7 @@ pub use presets::Scene;
 pub struct BlockBox {
     pub min: IVec3,
     pub size: IVec3,
+    pub material: u8,
 }
 
 impl BlockBox {
@@ -69,6 +70,55 @@ impl Lot {
 impl Grid {
     pub fn cells(&self) -> &[u8] {
         &self.cells
+    }
+
+    /// Start with the same geometry, but give every half-width cell its own
+    /// occupancy and bonds. This is not surface tiling: a new cut can remove
+    /// some children of a cell and leave the others in place.
+    pub(crate) fn refined(self) -> Self {
+        let dim = self.dim;
+        let mut fine = Self::new(dim * 2, self.span.saturating_mul(2).saturating_add(1));
+        let width = dim.x as usize;
+        let next = width * 2;
+        let level = next * (dim.z * 2) as usize;
+        for (y, slab) in self.cells.chunks_exact(width * dim.z as usize).enumerate() {
+            let start = 2 * y * level;
+            for (z, row) in slab.chunks_exact(width).enumerate() {
+                let dst = start + 2 * z * next;
+                if row.iter().all(|&cell| cell == 0) {
+                    continue;
+                }
+                for (&cell, pair) in row
+                    .iter()
+                    .zip(fine.cells[dst..dst + next].as_chunks_mut::<2>().0)
+                {
+                    pair.copy_from_slice(&[cell, cell]);
+                }
+                fine.cells.copy_within(dst..dst + next, dst + next);
+            }
+            fine.cells.copy_within(start..start + level, start + level);
+        }
+        // Disjoint lots already have exact merged surfaces and colliders.
+        // Reuse these until the first change, then rebuild only that lot.
+        let expand = |mut boxes: Vec<BlockBox>| {
+            for b in &mut boxes {
+                b.min *= 2;
+                b.size *= 2;
+            }
+            boxes
+        };
+        for lot in self.lots {
+            let base = lot.base * 2;
+            let mut grid = lot.grid.refined();
+            grid.origin = fine.origin + base.as_vec3();
+            fine.lots.push(Lot {
+                base,
+                grid,
+                collision: expand(lot.collision),
+                drawing: expand(lot.drawing),
+            });
+        }
+        fine
     }
 
     fn add_lot(&mut self, base: IVec3, mut grid: Grid) {
@@ -287,7 +337,13 @@ impl Grid {
                     let d = (p.as_vec3() + 0.5).distance_squared(local);
                     let q = p + base;
                     let seed = q.x + world.x * (q.z + world.z * q.y);
-                    let r = radius + (noise(seed as u32) - 0.5) * 0.66;
+                    // Correlated irregularity keeps neighboring chips together, with
+                    // subcell variation at the edge instead of a perfect round stamp.
+                    let patch = q / 3;
+                    let band = patch.x + world.x * (patch.z + world.z * patch.y);
+                    let r = radius
+                        + (noise(seed as u32) - 0.5) * 0.52
+                        + (noise(band as u32 ^ 0x57fe3af1) - 0.5) * (radius * 0.23).min(1.4);
                     if d <= r * r && self.cells[i] != 0 {
                         cut[i] = std::mem::take(&mut self.cells[i]);
                         n += 1;
@@ -300,11 +356,15 @@ impl Grid {
         }
         let lost = self.detach_unsupported();
         let unsupported = lost.iter().filter(|&&v| v != 0).count();
-        let edge = ((n as f32 / 80.).cbrt().ceil() as i32).clamp(1, 5);
-        let panel = ((unsupported as f32 / 120.).cbrt().ceil() as i32).clamp(3, 22);
+        let edge = ((n as f32 / 108.).cbrt().ceil() as i32).clamp(1, 10);
+        let panel = ((unsupported as f32 / 128.).cbrt().ceil() as i32).clamp(3, 44);
         Fracture {
-            hit: self.partition(cut, edge, false),
-            dropped: self.partition(lost, panel, false),
+            hit: self.partition(cut, edge, true),
+            dropped: if unsupported == 0 {
+                Vec::new()
+            } else {
+                self.partition(lost, panel, false)
+            },
             changed: vec![0],
         }
     }
@@ -361,7 +421,11 @@ impl Grid {
                     cells[row(y, z)].fill(0);
                 }
             }
-            boxes.push(BlockBox { min: p, size });
+            boxes.push(BlockBox {
+                min: p,
+                size,
+                material,
+            });
         }
         boxes
     }
@@ -378,6 +442,22 @@ pub fn noise(seed: u32) -> f32 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn finer_blocks_keep_the_shape_but_can_separate_individually() {
+        let mut g = Grid::new(ivec3(3, 3, 2), 4);
+        g.fill([0, 0, 0], [2, 3, 2], 2);
+        let mut refined = g.clone().refined();
+        assert_eq!(refined.count(), g.count() * 8);
+        assert_eq!(refined.origin, g.origin * 2.);
+        assert_eq!(refined.dim, g.dim * 2);
+        let corner = ivec3(0, 5, 0);
+        let tip = refined.origin + corner.as_vec3() + 0.5;
+        let cut = refined.fracture(tip, 0.5);
+        assert_eq!(cut.hit.iter().map(|b| b.count()).sum::<usize>(), 1);
+        assert_eq!(refined.get(corner), 0);
+        assert_eq!(refined.get(corner + IVec3::X), 2);
+        assert_eq!(refined.get(corner - IVec3::Y), 2);
+    }
     #[test]
     fn each_preset_is_stable_and_collider_volume_matches() {
         for scene in Scene::ALL {

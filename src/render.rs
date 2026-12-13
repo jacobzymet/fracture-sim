@@ -326,8 +326,8 @@ impl Renderer {
         out.clear();
         for b in sim.grid.render_boxes() {
             out.push(Instance::new(
-                b.center(sim.grid.origin),
-                b.size.as_vec3(),
+                b.center(sim.grid.origin) * sim.detail.cell_size(),
+                b.size.as_vec3() * sim.detail.cell_size(),
                 Quat::IDENTITY,
                 sim.grid.get(b.min) as f32,
                 0.995,
@@ -341,12 +341,13 @@ impl Renderer {
         pieces.clear();
         sim.for_rubble(|block, center, rotation| {
             let seed = block.min.x + 911 * block.min.y + 17_471 * block.min.z;
-            let tint = 0.955 + noise(seed as u32) * 0.05;
+            let tint =
+                (0.955 + noise(seed as u32) * 0.05) * if block.material == 2 { 0.81 } else { 1. };
             pieces.push(Instance::new(
                 center,
-                block.size.as_vec3() - 0.02,
+                (block.size.as_vec3() - 0.02) * sim.detail.cell_size(),
                 rotation,
-                3.,
+                if block.material == 5 { 5. } else { 3. },
                 tint,
             ));
         });
@@ -386,7 +387,7 @@ impl Renderer {
         self.old_active = sim.stats.active;
         self.old_launches = sim.stats.launches;
 
-        let dim = sim.grid.dim.as_vec3();
+        let dim = sim.dimensions();
         let reach = dim.length() * 0.74 + 13.;
         let focus = vec3(0., dim.y * 0.37, 0.);
         let sun = vec3(-0.55, 0.88, 0.56).normalize();
@@ -415,7 +416,7 @@ impl Renderer {
                 dim.x * 0.5,
                 dim.z * 0.5,
                 camera.distance.max(dim.length() * 0.68),
-                1.,
+                sim.detail.cell_size().recip(),
             ],
             sun: sun.extend(0.).to_array(),
         };

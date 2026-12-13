@@ -1,8 +1,5 @@
 use glam::{vec2, vec3, Mat4, Vec2, Vec3};
-use physics_destruction_sim::{
-    grid::{Grid, Scene},
-    sim::Sandbox,
-};
+use physics_destruction_sim::{grid::Scene, sim::Sandbox};
 
 const FOV: f32 = 34_f32.to_radians();
 pub const NEAR: f32 = 0.6;
@@ -30,7 +27,7 @@ impl Orbit {
     pub fn frame(game: &Sandbox, extent: Vec2) -> Self {
         let aspect = extent.x / extent.y;
         let vertical = crate::ui::vertical_fit(extent.y);
-        let size = game.grid.dim.as_vec3();
+        let size = game.dimensions();
         let (yaw, pitch) = match game.scene {
             Scene::Atrium => (0.58, 0.31),
             Scene::Span => (0.49, 0.27),
@@ -82,7 +79,7 @@ impl Orbit {
             self.walk = None;
             return;
         }
-        let dim = game.grid.dim.as_vec3();
+        let dim = game.dimensions();
         let setback = (dim.y * 0.63).clamp(31., 128.);
         self.walk = Some(Walk {
             eye: vec3(0., 6., dim.z * 0.5 + setback),
@@ -90,7 +87,7 @@ impl Orbit {
             pitch: -((dim.y * 0.40 - 6.) / setback).atan().clamp(0.08, 0.58),
         });
     }
-    pub fn walk(&mut self, move_by: Vec3, grid: &Grid) {
+    pub fn walk(&mut self, move_by: Vec3, game: &Sandbox) {
         let Some(view) = &mut self.walk else { return };
         let forward = vec3(-view.yaw.sin(), 0., -view.yaw.cos());
         let right = forward.cross(Vec3::Y);
@@ -101,7 +98,7 @@ impl Orbit {
             let mut end = view.eye;
             end[axis] += movement[axis];
             end = end.clamp(vec3(-540., 3., -540.), vec3(540., 460., 540.));
-            if end != view.eye && grid.contact(view.eye, end, 0.8).is_none() {
+            if end != view.eye && game.contact(view.eye, end, 0.8).is_none() {
                 view.eye = end;
             }
         }
@@ -176,16 +173,16 @@ mod tests {
         let orbit = view.eye();
         view.toggle(&sim);
         let start = view.eye();
-        view.walk(vec3(0., 0., 10.), &sim.grid);
+        view.walk(vec3(0., 0., 10.), &sim);
         assert!(view.eye().z < start.z - 9.);
         for _ in 0..80 {
-            view.walk(vec3(0., 0., 1.), &sim.grid);
+            view.walk(vec3(0., 0., 1.), &sim);
         }
         assert!(view.eye().z >= 2.);
         let before = view.eye();
         view.rotate(vec2(190., -140.));
         assert!(view.eye() == before && view.ray(extent * 0.5, extent).x > 0.3);
-        view.walk(vec3(1., 9., 0.), &sim.grid);
+        view.walk(vec3(1., 9., 0.), &sim);
         assert!(view.eye().y > before.y + 8.);
         view.toggle(&sim);
         assert_eq!(orbit, view.eye());

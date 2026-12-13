@@ -10,7 +10,7 @@ use glam::{vec2, Vec2, Vec3};
 use miniquad::*;
 use physics_destruction_sim::{
     grid::Scene,
-    sim::{self, Sandbox, Sphere, DT},
+    sim::{self, Detail, Sandbox, Sphere, DT},
 };
 use render::Renderer;
 use std::time::Instant;
@@ -18,6 +18,7 @@ use ui::{Action, Hud, Param, Status, SPEEDS};
 
 struct Options {
     scene: Scene,
+    detail: Detail,
     screenshot: Option<String>,
     demo: bool,
     first_person: bool,
@@ -31,6 +32,7 @@ struct Options {
 fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Options>, String> {
     let mut opt = Options {
         scene: Scene::Atrium,
+        detail: Detail::default(),
         screenshot: None,
         demo: false,
         first_person: false,
@@ -53,6 +55,14 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Options>, Stri
                 let name = args.next().ok_or_else(missing)?;
                 opt.scene = Scene::parse(&name)
                     .ok_or_else(|| format!("Unknown scene '{name}'. Try --help."))?;
+            }
+            "--detail" => {
+                let name = args.next().ok_or_else(missing)?;
+                opt.detail = match name.as_str() {
+                    "standard" => Detail::Standard,
+                    "fine" => Detail::Fine,
+                    _ => return Err("Choose --detail standard or --detail fine".into()),
+                };
             }
             "--demo" => opt.demo = true,
             "--first-person" => opt.first_person = true,
@@ -81,7 +91,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Options>, Stri
             }
             "--help" | "-h" => {
                 let ids = Scene::ALL.map(|s| s.id()).join("|");
-                println!("Physics Destruction Sim\n  --scene {ids}\n  --window 1280x800\n  --first-person (start in free view)\n  --clean (hide controls)\n  --demo [--ticks N] (start after an example impact)\n  --screenshot PATH.png (draw one frame, save and exit)\n  --offscreen (write a fixed-size framebuffer with --screenshot)\n  --smoke (exercise every preset without a display)");
+                println!("Physics Destruction Sim\n  --scene {ids}\n  --detail fine|standard (default fine)\n  --window 1280x800\n  --first-person (start in free view)\n  --clean (hide controls)\n  --demo [--ticks N] (start after an example impact)\n  --screenshot PATH.png (draw one frame, save and exit)\n  --offscreen (write a fixed-size framebuffer with --screenshot)\n  --smoke (exercise every preset without a display)");
                 return Ok(None);
             }
             _ if a.starts_with("-psn_") => {} // Some macOS launch services provide a process serial.
@@ -120,6 +130,7 @@ struct App {
     paused: bool,
     help: bool,
     browsing: Option<Scene>,
+    selection: Detail,
     hidden: bool,
     sphere: Sphere,
     captured: bool,
@@ -145,7 +156,7 @@ impl App {
     fn new(opt: Options, mut ctx: Box<Context>, viewport: Vec2) -> Self {
         let renderer = Renderer::new(ctx.as_mut());
         let hud = Hud::new(ctx.as_mut());
-        let mut game = Sandbox::new(opt.scene);
+        let mut game = Sandbox::with_detail(opt.scene, opt.detail);
         let mut camera = Orbit::frame(&game, viewport);
         if opt.first_person {
             camera.toggle(&game);
@@ -177,6 +188,7 @@ impl App {
             paused: false,
             help: false,
             browsing: None,
+            selection: opt.detail,
             hidden: opt.clean,
             sphere: Sphere::default(),
             captured: false,
@@ -213,6 +225,7 @@ impl App {
             fps: self.fps,
             show_help: self.help,
             browsing: self.browsing,
+            selection: self.selection,
             hidden: self.hidden,
         };
         self.hud
@@ -266,8 +279,10 @@ impl App {
     fn action(&mut self, action: Action) {
         match action {
             Action::Camera => self.switch_view(),
+            Action::Detail(d) => self.selection = d,
             Action::Browse => {
                 self.capture(false);
+                self.selection = self.game.detail;
                 self.browsing = if self.browsing.is_some() {
                     None
                 } else {
@@ -278,11 +293,14 @@ impl App {
                 self.help = false;
             }
             Action::Choose(scene) => {
+                if self.browsing.is_none() {
+                    self.selection = self.game.detail;
+                }
                 self.browsing = None;
                 self.drag = Drag::Idle;
-                if scene != self.game.scene {
+                if scene != self.game.scene || self.selection != self.game.detail {
                     let was_walk = self.camera.first_person();
-                    self.game = Sandbox::new(scene);
+                    self.game = Sandbox::with_detail(scene, self.selection);
                     self.camera = Orbit::frame(&self.game, extent());
                     if was_walk {
                         self.camera.toggle(&self.game);
@@ -302,7 +320,14 @@ impl App {
             }
             Action::Speed => self.speed = (self.speed + 1) % SPEEDS.len(),
             Action::Reset => {
-                self.game = Sandbox::new(self.game.scene);
+                self.game = Sandbox::with_detail(self.game.scene, self.game.detail);
+                // A reset can rebuild blocks around a camera that walked
+                // through a previous opening. Never leave the viewer trapped.
+                let eye = self.camera.eye();
+                if self.camera.first_person() && self.game.contact(eye, eye, 0.8).is_some() {
+                    self.camera = Orbit::frame(&self.game, extent());
+                    self.camera.toggle(&self.game);
+                }
                 self.renderer.invalidate();
                 self.accumulator = 0.;
             }
@@ -382,7 +407,7 @@ impl EventHandler for App {
                 * dt
                 * if self.shift { 90. } else { 30. };
             if move_by != Vec3::ZERO {
-                self.camera.walk(move_by, &self.game.grid);
+                self.camera.walk(move_by, &self.game);
             }
         }
         if self.arrow.iter().any(|&v| v) {
@@ -544,6 +569,10 @@ impl EventHandler for App {
         }
         if let Some(focus) = self.browsing {
             match key {
+                B if !repeat => self.action(Action::Detail(match self.selection {
+                    Detail::Fine => Detail::Standard,
+                    Detail::Standard => Detail::Fine,
+                })),
                 Left => self.browsing = Some(focus.offset(-4)),
                 Right => self.browsing = Some(focus.offset(4)),
                 Up => self.browsing = Some(focus.offset(-1)),

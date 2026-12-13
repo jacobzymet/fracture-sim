@@ -92,7 +92,7 @@ void main() {
         float joint = max(strength.x, strength.y);
         vec2 lip = clamp((0.052 + 0.48 * px - border) / px, 0.0, 1.0);
         float bevel = (max(lip.x, lip.y) - joint) * min(1.0, 0.075 / max(px.x,px.y));
-        vec3 cell = floor(world + vec3(Lot.x,0.0,Lot.y) - n * 0.01);
+        vec3 cell = floor((world + vec3(Lot.x,0.0,Lot.y) - n * 0.01) * Lot.w);
         float tone = kind < 2.5 ? hash(cell.xz + cell.y * vec2(45.0,83.0)) : hash(floor(uv));
         albedo = vec3(0.745,0.730,0.686) * (shade + 0.09 * (tone-0.5) + weather - 0.070);
         if (kind > 1.5 && kind < 2.5) albedo *= vec3(0.80,0.81,0.82);

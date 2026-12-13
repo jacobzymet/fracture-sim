@@ -8,6 +8,7 @@ in vec4 Rotation;
 
 uniform mat4 ViewProj;
 uniform mat4 LightProj;
+uniform vec4 Lot;
 
 out vec3 world;
 out vec3 normal;
@@ -27,7 +28,7 @@ void main() {
     // A single merged box can contain many cells. Face coordinates are in
     // block units, including on an arbitrarily rotated detached panel.
     vec2 spans = abs(Normal.x) * Size.yz + abs(Normal.y) * Size.zx + abs(Normal.z) * Size.xy;
-    uv = Face * max(vec2(1.0),round(spans));
+    uv = Face * max(vec2(1.0),round(spans * Lot.w));
     kind = Placement.w;
     shade = Size.w;
     gl_Position = ViewProj * vec4(world, 1.0);

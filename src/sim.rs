@@ -64,6 +64,8 @@ struct Ball {
 struct Rubble {
     handle: RigidBodyHandle,
     group: BlockBox,
+    last_vertical: f32,
+    can_split: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -72,13 +74,40 @@ pub struct Stats {
     pub broken: usize,
     pub unsupported: usize,
     pub retired: usize,
+    /// Secondary splits after actual rigid-body contacts. Does not count
+    /// cells twice: each child owns a subset of its parent's cells.
+    pub splits: usize,
     pub launches: usize,
     pub active: usize,
     pub bodies: usize,
     pub ticks: u64,
 }
 
+/// Cell detail changes the lattice resolution, never the outside dimensions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Detail {
+    Standard,
+    #[default]
+    Fine,
+}
+
+impl Detail {
+    pub fn multiplier(self) -> usize {
+        match self {
+            Self::Standard => 1,
+            Self::Fine => 8,
+        }
+    }
+    pub fn cell_size(self) -> f32 {
+        match self {
+            Self::Standard => 1.,
+            Self::Fine => 0.5,
+        }
+    }
+}
+
 pub struct Sandbox {
+    pub detail: Detail,
     pub scene: Scene,
     pub grid: Grid,
     pub stats: Stats,
@@ -99,13 +128,21 @@ pub struct Sandbox {
 
 impl Sandbox {
     pub fn new(scene: Scene) -> Self {
-        let grid = scene.build();
+        Self::with_detail(scene, Detail::Standard)
+    }
+
+    pub fn with_detail(scene: Scene, detail: Detail) -> Self {
+        let grid = match detail {
+            Detail::Standard => scene.build(),
+            Detail::Fine => scene.build().refined(),
+        };
         let stats = Stats {
             total: grid.count(),
             ..Stats::default()
         };
         let groups = grid.group_count();
         let mut sim = Self {
+            detail,
             scene,
             grid,
             stats,
@@ -138,6 +175,17 @@ impl Sandbox {
         sim
     }
 
+    pub fn dimensions(&self) -> Vec3 {
+        self.grid.dim.as_vec3() * self.detail.cell_size()
+    }
+
+    pub fn contact(&self, from: Vec3, to: Vec3, radius: f32) -> Option<Vec3> {
+        let cell = self.detail.cell_size();
+        self.grid
+            .contact(from / cell, to / cell, radius / cell)
+            .map(|p| p * cell)
+    }
+
     fn rebuild_anchored(&mut self, index: usize) {
         if let Some(old) = self.anchored[index].take() {
             self.colliders
@@ -148,8 +196,8 @@ impl Sandbox {
             .collision_group(index)
             .into_iter()
             .map(|b| {
-                let c = b.center(self.grid.origin);
-                let h = b.size.as_vec3() * 0.5;
+                let c = b.center(self.grid.origin) * self.detail.cell_size();
+                let h = b.size.as_vec3() * (0.5 * self.detail.cell_size());
                 (
                     Isometry::translation(c.x, c.y, c.z),
                     SharedShape::cuboid(h.x, h.y, h.z),
@@ -196,10 +244,7 @@ impl Sandbox {
         // A near-camera offset only. Sweeping this gap prevents spawning
         // through a wall even when the camera is close to a surface.
         let start = eye + dir * (settings.radius + 0.8);
-        let pos = self
-            .grid
-            .contact(eye, start, settings.radius)
-            .unwrap_or(start);
+        let pos = self.contact(eye, start, settings.radius).unwrap_or(start);
         self.launch_sphere(pos, dir, settings);
     }
 
@@ -244,10 +289,10 @@ impl Sandbox {
     }
 
     fn release(&mut self, block: BlockBox, contact: Vec3, impulse: Vec3, immediate: bool) {
-        let center = block.center(self.grid.origin);
+        let center = block.center(self.grid.origin) * self.detail.cell_size();
         let seed = (self.stats.broken as u32).wrapping_add(self.rubble.len() as u32);
         let random = vec3(noise(seed + 91), noise(seed + 315), noise(seed + 107)) * 2. - 1.;
-        let mass_scale = (block.count() as f32).cbrt();
+        let mass_scale = (block.count() as f32).cbrt() * self.detail.cell_size();
         let (linear, angular) = if immediate {
             let spread = (center - contact).normalize_or_zero();
             (
@@ -258,17 +303,36 @@ impl Sandbox {
             // Unsupported pieces start almost at rest; gravity drives the failure.
             (random * 0.32, random * (0.38 / mass_scale))
         };
+        self.insert_piece(
+            block,
+            Isometry::translation(center.x, center.y, center.z),
+            na_vec(linear),
+            na_vec(angular),
+            true,
+        );
+    }
+
+    fn insert_piece(
+        &mut self,
+        block: BlockBox,
+        pose: Isometry<f32>,
+        linear: Vector<f32>,
+        angular: Vector<f32>,
+        can_split: bool,
+    ) {
         let h = self.bodies.insert(
             RigidBodyBuilder::dynamic()
-                .translation(na_vec(center))
-                .linvel(na_vec(linear))
-                .angvel(na_vec(angular))
+                .position(pose)
+                .linvel(linear)
+                .angvel(angular)
                 .linear_damping(0.12)
                 .angular_damping(0.65),
         );
-        let e = block.size.as_vec3() * 0.5 - Vec3::splat(0.018);
+        let e = (block.size.as_vec3() * 0.5 - Vec3::splat(0.018)) * self.detail.cell_size();
         self.colliders.insert_with_parent(
             ColliderBuilder::cuboid(e.x, e.y, e.z)
+                // Preserve mass when splitting despite small contact gaps.
+                .mass(block.count() as f32 * self.detail.cell_size().powi(3))
                 .friction(0.8)
                 .restitution(0.06),
             h,
@@ -277,11 +341,93 @@ impl Sandbox {
         self.rubble.push(Rubble {
             handle: h,
             group: block,
+            last_vertical: linear.y,
+            can_split,
         });
     }
 
+    // A falling panel can crack a second time when it actually lands. Use
+    // local lattice axes so the children exactly reconstruct a rotated parent;
+    // both inherit its angular motion and velocity at their own centers.
+    fn split_piece(&mut self, i: usize) {
+        let old = self.rubble.swap_remove(i);
+        let body = &self.bodies[old.handle];
+        let pose = *body.position();
+        let linear = *body.linvel();
+        let angular = *body.angvel();
+        self.remove_body(old.handle);
+        let block = old.group;
+        let axis = (0..3).max_by_key(|&ax| block.size[ax]).unwrap();
+        let mut a = block;
+        let mut b = block;
+        a.size[axis] /= 2;
+        b.min[axis] += a.size[axis];
+        b.size[axis] -= a.size[axis];
+        debug_assert!(a.count() > 0 && a.count() + b.count() == block.count());
+        for part in [a, b] {
+            let local = (part.local_center() - block.local_center()) * self.detail.cell_size();
+            let offset = pose.rotation * na_vec(local);
+            let mut child = pose;
+            child.translation.vector += offset;
+            // Symmetric separation around the original center of mass.
+            let v = linear + angular.cross(&offset) + offset * 0.24;
+            self.insert_piece(part, child, v, angular, false);
+        }
+        self.stats.splits += 1;
+    }
+
+    fn settle_and_split(&mut self) {
+        let cell = self.detail.cell_size();
+        let mut queue = [0usize; 6];
+        let mut n = 0;
+        let room = MAX_RUBBLE
+            .saturating_sub(self.rubble.len())
+            .min(queue.len());
+        for (i, piece) in self.rubble.iter_mut().enumerate() {
+            let b = &mut self.bodies[piece.handle];
+            if b.is_sleeping() {
+                piece.last_vertical = 0.;
+                continue;
+            }
+            let half = (piece.group.size.as_vec3() * 0.5 - 0.018) * cell;
+            if b.translation().y < half.element_sum() {
+                // A fast chip can cross the ground between solver contacts.
+                // Project the deepest rotated corner back to the ground, not
+                // just the center. Ordinary contact stays with the solver.
+                let local_up = b.rotation().inverse_transform_vector(&Vector::y());
+                let floor = game_vec(&local_up).abs().dot(half);
+                if b.translation().y < floor - 0.07 {
+                    let mut p = *b.translation();
+                    p.y = floor;
+                    b.set_translation(p, true);
+                    let mut v = *b.linvel();
+                    if v.y < 0. {
+                        v.y = 0.;
+                        b.set_linvel(v, true);
+                    }
+                }
+            }
+            let current = b.linvel().y;
+            if piece.can_split
+                && n < room
+                && piece.last_vertical < -12.
+                && current - piece.last_vertical > 5.
+                && piece.group.size.max_element() as f32 * cell >= 3.
+                && piece.group.count() as f32 * cell.powi(3) >= 4.
+            {
+                queue[n] = i;
+                n += 1;
+            }
+            piece.last_vertical = current;
+        }
+        for index in queue[..n].iter().rev() {
+            self.split_piece(*index);
+        }
+    }
+
     fn break_at(&mut self, center: Vec3, radius: f32, impulse: Vec3) -> bool {
-        let cut = self.grid.fracture(center, radius);
+        let cell = self.detail.cell_size();
+        let cut = self.grid.fracture(center / cell, radius / cell);
         if cut.hit.is_empty() {
             return false;
         }
@@ -326,7 +472,7 @@ impl Sandbox {
                 self.balls[i].spent = true;
                 continue;
             }
-            if let Some(hit) = self.grid.contact(p, p + velocity * DT, r) {
+            if let Some(hit) = self.contact(p, p + velocity * DT, r) {
                 let direction = velocity.normalize_or_zero();
                 let center = hit + direction * r;
                 // A bounded game response. Speed and mass affect both the
@@ -370,6 +516,7 @@ impl Sandbox {
             &(),
             &(),
         );
+        self.settle_and_split();
         for i in (0..self.balls.len()).rev() {
             let ball = &mut self.balls[i];
             ball.age += 1;
@@ -424,13 +571,20 @@ impl Sandbox {
             assert!(body.translation().iter().all(|f| f.is_finite()));
             assert!(body.rotation().coords.iter().all(|f| f.is_finite()));
             assert!(body.linvel().iter().all(|f| f.is_finite()));
-            assert!(body.translation().y >= -0.5);
+            assert!(
+                body.translation().y >= -0.5,
+                "position={:?}, velocity={:?}, mass={} tick={}",
+                body.translation(),
+                body.linvel(),
+                body.mass(),
+                self.stats.ticks
+            );
         }
     }
 
     pub fn example_launch(&mut self) {
         // Reproducible shot through a solid part of each synthetic preset.
-        let d = self.grid.dim.as_vec3();
+        let d = self.dimensions();
         let p = match self.scene {
             Scene::Tower => vec3(3., 108., 18.),
             Scene::Spire => vec3(1., 84., 28.),
@@ -450,24 +604,27 @@ impl Sandbox {
 }
 
 pub fn smoke() {
-    for scene in Scene::ALL {
-        let mut sim = Sandbox::new(scene);
-        let before = std::time::Instant::now();
-        sim.example_launch();
-        for _ in 0..135 {
-            sim.advance();
-        }
-        sim.validate();
-        let s = sim.stats;
-        assert!(s.broken > 0, "{scene:?}: no impact");
-        if scene == Scene::Atrium {
-            assert!(s.unsupported > 0, "expected a local collapse");
-        }
-        println!(
+    for detail in [Detail::Standard, Detail::Fine] {
+        println!("Detail: {detail:?}");
+        for scene in Scene::ALL {
+            let mut sim = Sandbox::with_detail(scene, detail);
+            let before = std::time::Instant::now();
+            sim.example_launch();
+            for _ in 0..135 {
+                sim.advance();
+            }
+            sim.validate();
+            let s = sim.stats;
+            assert!(s.broken > 0, "{scene:?}: no impact");
+            if scene == Scene::Atrium {
+                assert!(s.unsupported > 0, "expected a local collapse");
+            }
+            println!(
             "{}: {} blocks, {} fractured, {} unsupported, {} bodies ({} awake); {} ticks in {:.1} ms",
             scene.name(), s.total, s.broken, s.unsupported, s.bodies, s.active, s.ticks,
             before.elapsed().as_secs_f64() * 1000.
         );
+        }
     }
     println!("smoke: ok");
 }
@@ -475,6 +632,75 @@ pub fn smoke() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotated_secondary_split_preserves_all_cells_and_linear_momentum() {
+        let mut game = Sandbox::with_detail(Scene::Wall, Detail::Fine);
+        let block = BlockBox {
+            min: glam::ivec3(3, 1, 4),
+            size: glam::ivec3(9, 4, 3),
+            material: 1,
+        };
+        let position = Isometry::new(Vector::new(4., 8., 7.), Vector::new(0.2, 0.3, 0.4));
+        let velocity = Vector::new(1., 2., 3.);
+        let angular = Vector::new(0., 1., 0.);
+        game.insert_piece(block, position, velocity, angular, true);
+        game.split_piece(0);
+        let mut center = Vector::zeros();
+        let mut total = Vector::zeros();
+        let mut mass = 0.;
+        let mut count = 0;
+        for r in &game.rubble {
+            let b = &game.bodies[r.handle];
+            center += b.translation() * b.mass();
+            total += b.linvel() * b.mass();
+            mass += b.mass();
+            count += r.group.count();
+        }
+        assert!((mass - block.count() as f32 * 0.125).abs() < 0.0001);
+        assert_eq!(count, block.count());
+        assert!((center / mass - position.translation.vector).norm() < 0.001);
+        assert!((total / mass - velocity).norm() < 0.001);
+    }
+
+    #[test]
+    fn fine_balance_contact_stays_above_floor() {
+        let mut game = Sandbox::with_detail(Scene::Balance, Detail::Fine);
+        game.example_launch();
+        for _ in 0..280 {
+            game.advance();
+            if game.bodies.iter().any(|(_, b)| b.translation().y < -0.5) {
+                game.validate();
+            }
+        }
+        assert!(game.stats.splits > 0, "large falling pieces never split");
+        assert!(game.stats.unsupported > game.stats.total * 9 / 10);
+        game.validate();
+    }
+
+    #[test]
+    fn detail_preserves_dimensions_and_ground_clearance() {
+        let coarse = Sandbox::new(Scene::Atrium);
+        let mut fine = Sandbox::with_detail(Scene::Atrium, Detail::Fine);
+        assert_eq!(coarse.dimensions(), fine.dimensions());
+        assert_eq!(coarse.stats.total * 8, fine.stats.total);
+        for x in [-11., 0., 16.] {
+            let from = vec3(x, 8., 71.);
+            let to = vec3(x, 8., -71.);
+            let a = coarse.contact(from, to, 1.);
+            let b = fine.contact(from, to, 1.);
+            assert_eq!(a.is_some(), b.is_some());
+            if let (Some(a), Some(b)) = (a, b) {
+                assert!(a.distance(b) < 0.5);
+            }
+        }
+        fine.example_launch();
+        for _ in 0..96 {
+            fine.advance();
+        }
+        assert!(fine.stats.broken > 0);
+        fine.validate();
+    }
 
     #[test]
     fn camera_launch_starts_within_a_radius_of_the_lens_clearance() {

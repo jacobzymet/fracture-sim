@@ -3,7 +3,7 @@ use glam::{vec2, Vec2};
 use miniquad::{Context, RenderPass};
 use physics_destruction_sim::{
     grid::Scene,
-    sim::{Sphere, Stats},
+    sim::{Detail, Sphere, Stats},
 };
 
 const BAR: Tint = [0.093, 0.105, 0.115, 1.];
@@ -73,6 +73,7 @@ pub enum Action {
     View,
     None,
     Choose(Scene),
+    Detail(Detail),
     Browse,
     Pause,
     Reset,
@@ -88,6 +89,7 @@ pub enum Action {
 pub struct Status {
     pub stats: Stats,
     pub scene: Scene,
+    pub selection: Detail,
     pub paused: bool,
     pub sphere: Sphere,
     pub first_person: bool,
@@ -302,7 +304,7 @@ impl Hud {
             true,
             PAPER,
         );
-        let chip = mode_x + button_w - 21.;
+        let chip = mode_x + button_w - 13.;
         self.paint.pill([chip - 9., 18., 18., 20.], 3., LINE);
         self.paint.centered("V", chip, 27.5, 11., true, PAPER);
         if w - mode_x - button_w > 570. {
@@ -456,7 +458,14 @@ impl Hud {
         }
     }
 
-    fn browser(&mut self, extent: Vec2, mouse: Vec2, current: Scene, focus: Scene) {
+    fn browser(
+        &mut self,
+        extent: Vec2,
+        mouse: Vec2,
+        current: Scene,
+        focus: Scene,
+        selection: Detail,
+    ) {
         let (w, h) = (742., 390.);
         let x = ((extent.x - w) * 0.5).floor();
         let y = ((extent.y - h) * 0.5).floor();
@@ -469,13 +478,42 @@ impl Hud {
         self.paint
             .text("Scenes", x + 24., y + 31., 19., true, PAPER);
         self.paint.text(
-            "Switching scenes resets the simulation.",
+            "Select a preset to apply changes.",
             x + 111.,
             y + 32.,
             13.,
             false,
             QUIET,
         );
+        self.paint
+            .text("Blocks", x + 402., y + 31., 13., false, QUIET);
+        for (detail, label, start, width) in [
+            (Detail::Standard, "Standard", 462., 104.),
+            (Detail::Fine, "Fine", 569., 87.),
+        ] {
+            let r = [x + start, y + 13., width, 36.];
+            self.hits.push((Action::Detail(detail), r));
+            let on = selection == detail;
+            self.paint.pill(
+                r,
+                5.,
+                if on {
+                    LINE
+                } else if contains(r, mouse) {
+                    HOVER
+                } else {
+                    BAR
+                },
+            );
+            self.paint.centered(
+                label,
+                x + start + width * 0.5,
+                y + 31.,
+                14.,
+                true,
+                if on { ACCENT } else { PAPER },
+            );
+        }
         self.button([x + w - 54., y + 13., 36., 36.], Action::Browse, mouse);
         self.paint
             .centered("×", x + w - 36., y + 30., 23., false, PAPER);
@@ -521,7 +559,10 @@ impl Hud {
                     true,
                     if selected { ACCENT } else { PAPER },
                 );
-                let n = format!("{} blocks", thousands(preview.count));
+                let n = format!(
+                    "{} blocks",
+                    thousands(preview.count * selection.multiplier())
+                );
                 self.paint
                     .text(&n, left + 62., top + 41., 12., false, QUIET);
             }
@@ -594,7 +635,7 @@ impl Hud {
             }
         }
         if let Some(focus) = s.browsing {
-            self.browser(extent, mouse, s.scene, focus);
+            self.browser(extent, mouse, s.scene, focus, s.selection);
         } else if s.show_help {
             self.help(extent, mouse);
         }
