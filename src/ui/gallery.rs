@@ -19,7 +19,7 @@ struct Gallery {
 }
 impl Gallery {
     const LEFT: f32 = 104.;
-    const TOP: f32 = 151.;
+    const TOP: f32 = 78.;
     const GAP: f32 = 14.;
     fn new(extent: Vec2) -> Self {
         let w = (extent.x - 36.).clamp(740., 1256.);
@@ -60,31 +60,7 @@ impl Gallery {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GalleryChoice {
-    City,
-    Tile(Scene),
-}
-
-impl GalleryChoice {
-    pub fn step(self, dx: isize, dy: isize) -> Self {
-        match self {
-            Self::City if dy > 0 => Self::Tile(Scene::ALL[0]),
-            Self::City if dy < 0 => Self::Tile(Scene::ALL[11]),
-            Self::City => Self::City,
-            Self::Tile(s) if (dy < 0 && s.index() < 4) || (dy > 0 && s.index() >= 8) => Self::City,
-            Self::Tile(s) => Self::Tile(navigate(s, dx, dy)),
-        }
-    }
-    pub fn action(self) -> Action {
-        match self {
-            Self::City => Action::Choose(Scene::Skyline),
-            Self::Tile(Scene::Skyline) => Action::City,
-            Self::Tile(s) => Action::Choose(s),
-        }
-    }
-}
-fn navigate(focus: Scene, dx: isize, dy: isize) -> Scene {
+pub fn navigate(focus: Scene, dx: isize, dy: isize) -> Scene {
     let i = focus.index() as isize;
     let col = (i % 4 + dx).rem_euclid(4);
     let row = (i / 4 + dy).rem_euclid(3);
@@ -96,7 +72,7 @@ impl Hud {
         extent: Vec2,
         mouse: Vec2,
         current: Scene,
-        focus: GalleryChoice,
+        focus: Scene,
         selection: Detail,
     ) {
         let gallery = Gallery::new(extent);
@@ -111,19 +87,10 @@ impl Hud {
         self.paint
             .text("Scenes", x + pad, y + 31., 20., true, PAPER);
 
-        let summary = match focus {
-            GalleryChoice::City => format!(
-                "{} blocks",
-                thousands(BLOCKS[Scene::Skyline.index()] * selection.multiplier())
-            ),
-            GalleryChoice::Tile(Scene::Skyline) => "View-only scenery".to_owned(),
-            GalleryChoice::Tile(scene) => {
-                format!(
-                    "{} blocks",
-                    thousands(BLOCKS[scene.index()] * selection.multiplier())
-                )
-            }
-        };
+        let summary = format!(
+            "{} blocks",
+            thousands(BLOCKS[focus.index()] * selection.multiplier())
+        );
         self.paint
             .text(&summary, x + pad + 92., y + 32., 13., false, QUIET);
         let right = x + w - pad;
@@ -165,40 +132,6 @@ impl Hud {
         }
         self.paint.rect(x + pad, y + 61., w - 2. * pad, 1., LINE);
 
-        let r = [x + pad, y + 72., w - 2. * pad, 62.];
-        self.hits.push((GalleryChoice::City.action(), r));
-        let focused = focus == GalleryChoice::City;
-        let color = if focused {
-            ACCENT
-        } else if contains(r, mouse) {
-            LINE
-        } else {
-            HOVER
-        };
-        let ink = if focused { BAR } else { PAPER };
-        self.paint.pill(r, 7., color);
-        self.paint
-            .city_preview([r[0] + 4., r[1] + 4., 86., 54.], true);
-        self.paint
-            .text("City Skyline", r[0] + 102., r[1] + 20., 18., true, ink);
-        self.paint.text(
-            "Playable block sandbox · 18 towers",
-            r[0] + 102.,
-            r[1] + 43.,
-            12.,
-            false,
-            if focused { BAR } else { QUIET },
-        );
-        self.paint
-            .text("Play", right - 111., r[1] + 30., 14., true, ink);
-        self.paint.pill(
-            [right - 68., r[1] + 18., 54., 26.],
-            5.,
-            if focused { BAR } else { LINE },
-        );
-        self.paint
-            .centered("Enter", right - 41., r[1] + 31., 13., true, PAPER);
-
         for (i, label) in ["Classics", "High-rises", "Structures"]
             .into_iter()
             .enumerate()
@@ -211,20 +144,15 @@ impl Hud {
         for (i, scene) in Scene::ALL.into_iter().enumerate() {
             let [left, top, width, height] = gallery.entry(i);
             let r = [left - 4., top - 4., width + 8., height + 7.];
-            self.hits.push((GalleryChoice::Tile(scene).action(), r));
-            let viewing = scene == Scene::Skyline;
-            let active = scene == current && !viewing;
-            let focused = focus == GalleryChoice::Tile(scene);
+            self.hits.push((Action::Choose(scene), r));
+            let active = scene == current;
+            let focused = focus == scene;
             let compact = width < 178.;
             let photos = height - 28.;
             if focused || contains(r, mouse) {
                 self.paint.pill(r, 5., if focused { ACCENT } else { HOVER });
             }
-            if viewing {
-                self.paint.city_preview([left, top, width, photos], false);
-            } else {
-                self.paint.scene(i, [left, top, width, photos]);
-            }
+            self.paint.scene(i, [left, top, width, photos]);
             let name_ink = if focused { BAR } else { PAPER };
             let cy = top + photos + 14.;
             let mut tx = left + 2.;
@@ -234,15 +162,7 @@ impl Hud {
                 tx += 13.;
             }
             self.paint.text(
-                if scene == Scene::Skyline {
-                    if compact {
-                        "Fly-through"
-                    } else {
-                        "Skyline fly-through"
-                    }
-                } else {
-                    scene.name()
-                },
+                scene.name(),
                 tx,
                 cy,
                 if compact { 12. } else { 14. },
@@ -250,11 +170,7 @@ impl Hud {
                 name_ink,
             );
             if !compact {
-                let count = if viewing {
-                    "View only".to_owned()
-                } else {
-                    thousands(BLOCKS[i] * selection.multiplier())
-                };
+                let count = thousands(BLOCKS[i] * selection.multiplier());
                 self.paint.text(
                     &count,
                     left + width - 3. - self.paint.width(&count, 12., true),
@@ -297,6 +213,14 @@ mod tests {
     use super::*;
     #[test]
     fn gallery_counts_and_keyboard_order_match_their_scenes() {
+        assert_eq!(Scene::ALL[7], Scene::Skyline);
+        assert_eq!(
+            Scene::ALL
+                .iter()
+                .filter(|&&scene| scene == Scene::Skyline)
+                .count(),
+            1
+        );
         for (i, scene) in Scene::ALL.into_iter().enumerate() {
             assert_eq!(BLOCKS[i], scene.build().count());
             assert_eq!(navigate(navigate(scene, 0, -1), 0, 1), scene);
@@ -314,24 +238,15 @@ mod tests {
                 assert!(x >= 0. && x + width <= w as f32);
                 assert!(y >= 0. && y + height <= h as f32);
                 let (w, h) = (width, height);
-                assert!(g.entry(0)[1] > y + 134.);
-                assert_eq!(
-                    GalleryChoice::Tile(Scene::ALL[0]).step(0, -1),
-                    GalleryChoice::City
-                );
-                assert_eq!(
-                    GalleryChoice::City.step(0, 1),
-                    GalleryChoice::Tile(Scene::ALL[0])
-                );
-                assert_eq!(GalleryChoice::City.action(), Action::Choose(Scene::Skyline));
-                assert_eq!(GalleryChoice::Tile(Scene::Skyline).action(), Action::City);
+                assert!(g.entry(0)[1] > y + 61.);
                 for i in 0..Scene::ALL.len() {
                     let [left, top, ew, eh] = g.entry(i);
                     assert!(left >= x + g.margin && left + ew <= x + w - g.margin);
                     assert!(
-                        top >= y + 150. && top + eh <= y + h - if g.footer { 48. } else { 14. }
+                        top >= y + Gallery::TOP
+                            && top + eh <= y + h - if g.footer { 48. } else { 14. }
                     );
-                    assert!((66.0..=256.0).contains(&ew) && eh >= 69.);
+                    assert!((105.0..=256.0).contains(&ew) && eh >= 95.);
                     assert!(((eh - 28.) * 1.6 - ew).abs() < 1.);
                     for j in 0..i {
                         let [px, py, pw, ph] = g.entry(j);

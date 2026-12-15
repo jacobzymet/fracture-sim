@@ -9,7 +9,6 @@ pub type Tint = [f32; 4];
 const ATLAS: usize = 1024;
 const PX: f32 = 30.;
 const SHEET_Y: usize = 544;
-const CITY_Y: usize = SHEET_Y - 160;
 const TILE: [usize; 2] = [256, 160];
 const LIMIT: usize = 16_000;
 const WHITE: [f32; 2] = [1.5 / ATLAS as f32; 2];
@@ -62,7 +61,7 @@ fn atlas() -> (Vec<u8>, HashMap<(bool, char), Glyph>) {
                 x = 2;
                 h = 0;
             }
-            assert!(y + height + 2 < CITY_Y);
+            assert!(y + height + 2 < SHEET_Y);
             for row in 0..height {
                 for col in 0..w {
                     let offset = ((y + row) * ATLAS + col + x) * 4;
@@ -103,26 +102,6 @@ fn atlas() -> (Vec<u8>, HashMap<(bool, char), Glyph>) {
     {
         pixel[..3].copy_from_slice(rgb);
         pixel[3] = 255;
-    }
-    let previews = [
-        include_bytes!("../assets/city.png").as_slice(),
-        include_bytes!("../assets/city-play.png").as_slice(),
-    ];
-    for (slot, bytes) in previews.into_iter().enumerate() {
-        let mut decoder = png::Decoder::new(bytes).read_info().expect("city preview");
-        let mut thumbnail = vec![0; decoder.output_buffer_size()];
-        let info = decoder
-            .next_frame(&mut thumbnail)
-            .expect("city preview pixels");
-        assert_eq!(
-            (info.width, info.height, info.color_type),
-            (256, 160, png::ColorType::Rgb)
-        );
-        for (i, rgb) in thumbnail.as_chunks::<3>().0.iter().enumerate() {
-            let j = ((CITY_Y + i / 256) * ATLAS + slot * 256 + i % 256) * 4;
-            pixels[j..j + 3].copy_from_slice(rgb);
-            pixels[j + 3] = 255;
-        }
     }
     (pixels, table)
 }
@@ -202,22 +181,6 @@ impl Paint {
         }
         self.indices
             .extend([first, first + 1, first + 2, first, first + 2, first + 3]);
-    }
-
-    pub fn city_preview(&mut self, [x, y, w, h]: [f32; 4], playable: bool) {
-        let u0 = if playable { 256. } else { 0. };
-        let [u, v, r, b] = [
-            u0 + 0.5,
-            CITY_Y as f32 + 0.5,
-            u0 + 255.5,
-            SHEET_Y as f32 - 0.5,
-        ]
-        .map(|p| p / ATLAS as f32);
-        self.quad(
-            [[x, y], [x + w, y], [x + w, y + h], [x, y + h]],
-            [[u, v], [r, v], [r, b], [u, b]],
-            [1.; 4],
-        );
     }
 
     pub fn scene(&mut self, index: usize, [x, y, w, h]: [f32; 4]) {

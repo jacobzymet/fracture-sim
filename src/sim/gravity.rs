@@ -1,7 +1,7 @@
 //! A self-contained tabletop. All tiles are independent dynamic bodies.
 //! Only the floor and the two chute assemblies are fixed. Once the arrangement is
 //! released, support, transfer of motion and rest come from contacts alone.
-use super::{game_vec, na_vec, DT};
+use super::{game_vec, loose_block, na_vec, DT};
 use glam::{vec3, Quat, Vec3};
 use rapier3d::prelude::*;
 use std::f32::consts::{FRAC_PI_2, TAU};
@@ -110,7 +110,7 @@ impl Table {
     const SUPPORT_Y: f32 = 0.74;
     const CUBE: f32 = 1.7;
 
-    pub fn new(arrangement: Arrangement) -> Self {
+    fn empty(arrangement: Arrangement) -> Self {
         let mut me = Self {
             arrangement,
             tiles: vec![],
@@ -135,6 +135,11 @@ impl Table {
                 .friction(0.63)
                 .build(),
         );
+        me
+    }
+
+    pub fn new(arrangement: Arrangement) -> Self {
+        let mut me = Self::empty(arrangement);
         match arrangement {
             Arrangement::Spiral => me.spiral(),
             Arrangement::Balance => me.seesaw(),
@@ -149,7 +154,7 @@ impl Table {
 
     fn tile(&mut self, center: Vec3, size: Vec3, q: Quat, color: usize, movable: bool) {
         let builder = if movable {
-            RigidBodyBuilder::dynamic()
+            loose_block()
         } else {
             RigidBodyBuilder::fixed()
         };
@@ -195,7 +200,7 @@ impl Table {
         let y = 3. * tilt.cos() + 1.3 * tilt.sin() + 0.003;
         for (x, direction) in [(-5.5, 0.), (5.5, 1.)] {
             let h = self.bodies.insert(
-                RigidBodyBuilder::dynamic()
+                loose_block()
                     .translation(Vector::new(x, y, 0.))
                     .rotation(na_vec(q.to_scaled_axis()))
                     .build(),
@@ -418,12 +423,9 @@ impl Table {
             }
             let size = Vec3::splat(Self::CUBE);
             let y = Self::SUPPORT_Y + Self::CUBE * 0.5 + Self::DROP_HEIGHT * Self::DROP_SCALE;
-            let body = self.bodies.insert(
-                RigidBodyBuilder::dynamic()
-                    .translation(Vector::new(x, y, 0.))
-                    .ccd_enabled(true)
-                    .build(),
-            );
+            let body = self
+                .bodies
+                .insert(loose_block().translation(Vector::new(x, y, 0.)).build());
             self.colliders.insert_with_parent(
                 ColliderBuilder::cuboid(size.x * 0.5, size.y * 0.5, size.z * 0.5)
                     .density([0.54, 5.4][i])
@@ -578,6 +580,66 @@ impl Table {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn falling_tiles_do_not_cross_thin_shelves_or_each_other() {
+        // No initial velocity. At contact, gravity alone carries the tile
+        // farther than both thicknesses combined in one integration step.
+        // Vary the start height so a lucky tick boundary cannot mask a miss.
+        let mut t = Table::empty(Arrangement::Cascade);
+        let mut checks = Vec::new();
+        for i in 0..16 {
+            let x = (i as f32 - 7.5) * 3.;
+            let movable = i >= 8;
+            let y = if movable { 0.04 } else { 2. };
+            t.tile(
+                vec3(x, y, 0.),
+                vec3(2., 0.08, 2.),
+                Quat::IDENTITY,
+                1,
+                movable,
+            );
+            let upper = t.actors.len();
+            let height = y + 28. + (i % 8) as f32 * 0.033;
+            t.tile(
+                vec3(x, height, 0.),
+                vec3(0.55, 0.08, 0.55),
+                Quat::IDENTITY,
+                2,
+                true,
+            );
+            checks.push((upper, y, movable));
+        }
+        t.record();
+        let mut minima = [f32::INFINITY; 16];
+        for _ in 0..360 {
+            t.advance();
+            let frame = t.frame(t.tick());
+            for (i, &(upper, y, movable)) in checks.iter().enumerate() {
+                let lower_y = if movable {
+                    frame[upper - 1].center.y
+                } else {
+                    y
+                };
+                minima[i] = minima[i].min(frame[upper].center.y - lower_y);
+            }
+        }
+        eprintln!("minimum vertical separation for 16 gravity drops: {minima:?}");
+        for (i, &(upper, y, movable)) in checks.iter().enumerate() {
+            assert!(minima[i] > 0.06, "tile {i} crossed the supporting surface");
+            let frame = t.frame(t.tick());
+            let below = if movable {
+                frame[upper - 1].center.y
+            } else {
+                y
+            };
+            let rest = frame[upper].center.y - below;
+            assert!(
+                (rest - 0.08).abs() < 0.008,
+                "tile {i} didn't settle: {rest}"
+            );
+        }
+    }
 
     #[test]
     fn a_balanced_plank_stays_level_before_the_extra_tile_lands() {

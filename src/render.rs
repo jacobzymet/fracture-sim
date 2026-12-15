@@ -378,9 +378,6 @@ struct View {
 
 pub struct Renderer {
     table_key: Option<(Arrangement, usize, f32)>,
-    city_instances: Vec<crate::city::BuildingPart>,
-    city_ready: bool,
-    city_count: usize,
     motion: BlockMotion,
     ground: Batch,
     static_blocks: Batch,
@@ -445,9 +442,6 @@ impl Renderer {
             old_tick: 0,
             motion: BlockMotion::default(),
             table_key: None,
-            city_instances: Vec::new(),
-            city_ready: false,
-            city_count: 0,
             old_mix: (0., 1.),
             old_moving: false,
             old_launches: 0,
@@ -458,7 +452,6 @@ impl Renderer {
     pub fn invalidate(&mut self) {
         self.cached = None;
         self.table_key = None;
-        self.city_ready = false;
         self.snap_blocks();
     }
 
@@ -638,41 +631,6 @@ impl Renderer {
                 changed,
             },
         );
-    }
-
-    pub fn draw_city(
-        &mut self,
-        ctx: &mut Context,
-        camera: &Orbit,
-        aspect: f32,
-        target: Option<RenderPass>,
-    ) -> usize {
-        let changed = !self.city_ready;
-        if changed {
-            self.city_count = crate::city::blocks(&mut self.city_instances);
-            self.static_blocks.instances.clear();
-            self.chunks.instances.clear();
-            self.balls.instances.clear();
-            self.static_blocks
-                .instances
-                .extend(self.city_instances.iter().map(|p| {
-                    Instance::new(p.center, p.size, Quat::IDENTITY, 10. + p.finish as f32, 1.)
-                }));
-            self.static_blocks.upload(ctx);
-            self.city_ready = true;
-        }
-        self.draw_scene(
-            ctx,
-            camera,
-            aspect,
-            target,
-            View {
-                dim: crate::city::SIZE,
-                density: -1.,
-                changed,
-            },
-        );
-        self.city_count
     }
 
     fn draw_scene(

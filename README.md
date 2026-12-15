@@ -8,4 +8,4 @@ A 3D block destruction sandbox for Windows and macOS, built in Rust. Try 12 scen
 cargo run --locked --release
 ```
 
-Click to launch a sphere, drag to orbit, or use WASD to fly. Press `Tab` to play **City Skyline** or choose another scene, `G` for the gravity tabletop, or `Y` for the optional Skyline fly-through. [Controls and technical notes](docs/guide.md).
+Click to launch a sphere, drag to orbit, or use WASD to fly. Press `Tab` to choose a scene, `8` for **City Skyline**, or `G` for the gravity tabletop. [Controls and technical notes](docs/guide.md).

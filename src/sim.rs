@@ -1,5 +1,5 @@
 //! Fixed-step game dynamics. Rapier handles arbitrary orientations, contact,
-//! friction, piles, sleeping and continuous collision detection on spheres.
+//! friction, piles, sleeping and continuous collision detection.
 //! Only the anchored lattice participates in the bond rule in grid.rs.
 mod burst;
 mod carried;
@@ -58,6 +58,13 @@ fn na_vec(v: Vec3) -> Vector<f32> {
 
 fn game_vec(v: &Vector<f32>) -> Vec3 {
     vec3(v.x, v.y, v.z)
+}
+
+// The distance a falling tile travels in a tick can exceed its thickness.
+// Use swept contacts for moving boxes here and on the gravity tabletop.
+// Rapier activates these checks only when motion warrants them.
+fn loose_block() -> RigidBodyBuilder {
+    RigidBodyBuilder::dynamic().ccd_enabled(true)
 }
 
 struct Ball {
@@ -384,7 +391,7 @@ impl Sandbox {
         can_split: bool,
     ) {
         let h = self.bodies.insert(
-            RigidBodyBuilder::dynamic()
+            loose_block()
                 .position(pose)
                 .linvel(linear)
                 .angvel(angular)

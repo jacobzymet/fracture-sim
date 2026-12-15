@@ -63,15 +63,13 @@ In **Drop**, two toy cubes with a tenfold mass difference fall 2.4 metres from r
 
 Drag to orbit, Shift-drag to pan, and press `F` to fit. Slow down with `T`, scrub the bottom track to pause, or press `,` and `.` to step through individual frames. `R` rewinds the run without discarding the recording. Choosing a layout starts a fresh run. Your sandbox waits unchanged until you return with `G` or **Sandbox**.
 
-The tabletop solves contacts twice per 90 Hz tick, or four times in the calibrated drop. It stores each dynamic body's transform once per tick, in a packed 28-byte record, until the pieces settle or the recording reaches 24 seconds. Fixed pieces do not consume history and each part of a rigid assembly shares one recorded pose. The tabletop runs on a dedicated single-worker pool. The main sandbox still uses its original solver. Replaying restores those transforms rather than repeating the calculation. Between ticks, the renderer smooths tile positions and rotations. In the main sandbox it also smooths compatible block poses, but snaps to the new state when the arrangement changes. Drawn poses never change simulation results.
+The tabletop solves contacts twice per 90 Hz tick, or four times in the calibrated drop. It stores each dynamic body's transform once per tick, in a packed 28-byte record, until the pieces settle or the recording reaches 24 seconds. Fixed pieces do not consume history and each part of a rigid assembly shares one recorded pose. The tabletop runs on a dedicated single-worker pool. The sandbox and tabletop both check the swept paths of fast-moving rigid blocks between ticks to catch thin surfaces. Visual-only pieces beyond the sandbox’s physics budget are not covered. Replaying restores those transforms rather than repeating the calculation. Between ticks, the renderer smooths tile positions and rotations. In the main sandbox it also smooths compatible block poses, but snaps to the new state when the arrangement changes. Drawn poses never change simulation results.
 
 ## City Skyline
 
-Press `Tab` and pick **City Skyline** at the top to play in the 18-tower block city. Broad stepped shapes sit alongside extremely narrow spires. These are solid toy-block stacks, not models of real buildings. Choose **Standard** if loading or frame rate is a concern.
+Press `Tab` and pick **City Skyline** in the **High-rises** row, or press `8` to open it directly. Inside the gallery, `Home` highlights City Skyline and `Enter` opens it. Broad stepped shapes sit alongside extremely narrow spires. These are solid toy-block stacks, not models of real buildings. Choose **Standard** if loading or frame rate is a concern.
 
-**Skyline fly-through** is a separate, optional view with 190 fictional buildings and no physical interaction. Select it in the high-rises row or press `Y`.
-
-Hold **Shift** to cross town faster and **Ctrl** for precise movement while flying. `F` returns to the original overview, `V` switches between orbit and fly, and `Y` returns to the sandbox. The previous scene and camera stay in memory.
+Hold **Shift** to cross town faster while flying. `F` returns to the original overview and `V` switches between orbit and fly.
 
 ## Instant replay
 
@@ -112,7 +110,7 @@ City Skyline's 21,252,400 fine cells are **not** 21 million independent moving r
 
 ### Performance
 
-For a local CPU benchmark of the passive scenes, run `cargo run --release --locked --example gravity_profile -- 8`. This reports median and 95th-percentile tick times in microseconds after 32 warm-up ticks, without creating a window. In an A/B comparison against `e3f06d5` on a Linux Xeon cloud machine pinned to two logical CPUs, the median of three five-repeat batches was:
+For a local CPU benchmark of the passive scenes, run `cargo run --release --locked --example gravity_profile -- 8`. This reports median and 95th-percentile tick times in microseconds after 32 warm-up ticks, without creating a window. In a comparison made before continuous block contacts were enabled, against `e3f06d5` on a Linux Xeon cloud machine pinned to two logical CPUs, the median of three five-repeat batches was:
 
 | Passive scene | Median tick before → after | 95th percentile before → after |
 | --- | ---: | ---: |

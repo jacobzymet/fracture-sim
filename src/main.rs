@@ -1,5 +1,4 @@
 mod camera;
-mod city;
 mod display;
 mod drawable;
 mod focus;
@@ -19,11 +18,10 @@ use physics_destruction_sim::{
 use render::Renderer;
 use replay::{Playback, Reel};
 use std::time::{Duration, Instant};
-use ui::{Action, GalleryChoice, Hud, Param, Status, SPEEDS};
+use ui::{Action, Hud, Param, Status, SPEEDS};
 
 struct Options {
     scene: Scene,
-    city: bool,
     detail: Detail,
     burst: Burst,
     screenshot: Option<String>,
@@ -40,7 +38,6 @@ struct Options {
 fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Options>, String> {
     let mut opt = Options {
         scene: Scene::Atrium,
-        city: false,
         detail: Detail::default(),
         burst: Burst::Off,
         screenshot: None,
@@ -84,7 +81,6 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Options>, Stri
             }
             "--demo" => opt.demo = true,
             "--first-person" => opt.first_person = true,
-            "--city" => opt.city = true,
             "--clean" => opt.clean = true,
             "--offscreen" => opt.offscreen = true,
             "--window-log" => opt.window_log = Some(args.next().ok_or_else(missing)?),
@@ -111,7 +107,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Options>, Stri
             }
             "--help" | "-h" => {
                 let ids = Scene::ALL.map(|s| s.id()).join("|");
-                println!("Physics Destruction Sim\n  --scene {ids}\n  --detail fine|standard (default fine)\n  --window 1280x800\n  --window-log PATH (save local drawable diagnostics)\n  --city (open the scenery-only city view)\n  --first-person (start in free view)\n  --clean (hide controls)\n  --burst off|1|2|3 (default off)\n  --demo [--ticks N] (start after an example impact)\n  --screenshot PATH.png (draw one frame, save and exit)\n  --offscreen (write a fixed-size framebuffer with --screenshot)\n  --smoke (exercise every preset without a display)");
+                println!("Physics Destruction Sim\n  --scene {ids}\n  --detail fine|standard (default fine)\n  --window 1280x800\n  --window-log PATH (save local drawable diagnostics)\n  --first-person (start in free view)\n  --clean (hide controls)\n  --burst off|1|2|3 (default off)\n  --demo [--ticks N] (start after an example impact)\n  --screenshot PATH.png (draw one frame, save and exit)\n  --offscreen (write a fixed-size framebuffer with --screenshot)\n  --smoke (exercise every preset without a display)");
                 return Ok(None);
             }
             _ if a.starts_with("-psn_") => {} // Some macOS launch services provide a process serial.
@@ -143,8 +139,6 @@ struct App {
     reel: Reel,
     watch: Option<Playback>,
     lab: Option<Box<tabletop::Lab>>,
-    city_return: Option<(Orbit, bool)>,
-    precision: bool,
     notice: Option<(&'static str, Instant)>,
     shown_flight: bool,
     return_hidden: bool,
@@ -162,7 +156,7 @@ struct App {
     speed: usize,
     paused: bool,
     help: bool,
-    browsing: Option<GalleryChoice>,
+    browsing: Option<Scene>,
     selection: Detail,
     hidden: bool,
     sphere: Sphere,
@@ -226,10 +220,6 @@ impl App {
             game.validate();
         }
         let now = Instant::now();
-        let city_return = opt.city.then_some((camera, opt.clean));
-        if opt.city {
-            camera = Orbit::city(viewport);
-        }
         Self {
             ctx,
             renderer,
@@ -239,8 +229,6 @@ impl App {
             reel,
             watch: None,
             lab: None,
-            city_return,
-            precision: false,
             notice: (!opt.demo && !opt.first_person).then_some((
                 "Click to launch     ·     Drag to orbit     ·     WASD to fly",
                 now + std::time::Duration::from_secs(8),
@@ -279,28 +267,6 @@ impl App {
     }
 
     fn draw_to(&mut self, size: Vec2, target: Option<RenderPass>) {
-        if self.city_return.is_some() {
-            if self.camera.fitted.is_some_and(|v| v != size) {
-                self.camera = Orbit::city(size);
-            }
-            let count =
-                self.renderer
-                    .draw_city(self.ctx.as_mut(), &self.camera, size.x / size.y, target);
-            self.hud.draw_city(
-                self.ctx.as_mut(),
-                size,
-                self.mouse,
-                target,
-                ui::CityStatus {
-                    count,
-                    flying: self.camera.first_person(),
-                    captured: self.captured,
-                    hidden: self.hidden,
-                    help: self.help,
-                },
-            );
-            return;
-        }
         if let Some(lab) = &self.lab {
             if self.camera.fitted.is_some_and(|v| v != size) {
                 self.camera = Orbit::table(lab.world.arrangement, size);
@@ -401,7 +367,7 @@ impl App {
             self.captured = active;
             window::set_cursor_grab(active);
             window::show_mouse(!active);
-            if active && self.city_return.is_none() && !self.shown_flight {
+            if active && !self.shown_flight {
                 self.shown_flight = true;
                 self.cue("W / S follow your view     ·     Q / E down and up     ·     Esc releases the mouse",5.5);
             } else {
@@ -419,71 +385,10 @@ impl App {
             Instant::now() + std::time::Duration::from_secs_f32(seconds),
         ));
     }
-    fn toggle_city(&mut self) {
-        if let Some((camera, hidden)) = self.city_return.take() {
-            self.capture(false);
-            self.camera = camera;
-            self.hidden = hidden;
-        } else {
-            self.city_return = Some((self.camera, self.hidden));
-            self.capture(false);
-            self.camera = Orbit::city(extent());
-            self.hidden = false;
-        }
-        self.precision = false;
-        self.help = false;
-        self.renderer.invalidate();
-        self.notice = None;
-        self.previous = Instant::now();
-    }
-    fn city_key(&mut self, key: KeyCode, mods: KeyMods, repeat: bool) {
-        use KeyCode::*;
-        if mods.alt || mods.logo {
-            return;
-        }
-        self.precision = mods.ctrl || matches!(key, LeftControl | RightControl);
-        if matches!(key, Slash | F1) && !repeat {
-            self.action(Action::Help);
-            return;
-        }
-        if self.help {
-            if key == Escape {
-                self.action(Action::Help);
-            }
-            return;
-        }
-        if let Some(i) = Self::move_key(key) {
-            if !self.camera.first_person() {
-                self.camera.toggle_city();
-            }
-            if !self.captured {
-                self.capture(true);
-            }
-            self.movement[i] = true;
-            return;
-        }
-        match key {
-            Left => self.arrow[0] = true,
-            Right => self.arrow[1] = true,
-            Up => self.arrow[2] = true,
-            Down => self.arrow[3] = true,
-            _ if repeat => {}
-            Escape if self.captured => self.capture(false),
-            Escape if self.hidden => self.hidden = false,
-            Escape | Y => self.toggle_city(),
-            V => self.action(Action::Camera),
-            F => self.action(Action::Frame),
-            H => self.hidden = !self.hidden,
-            Equal | KpAdd => self.camera.zoom(1.),
-            Minus | KpSubtract => self.camera.zoom(-1.),
-            _ => {}
-        }
-    }
     fn clear_window_input(&mut self) {
         self.capture(false);
         self.mouse = Vec2::splat(-1.);
         self.shift = false;
-        self.precision = false;
     }
     fn simulate(&mut self) {
         self.renderer.remember_blocks(&self.game);
@@ -562,25 +467,6 @@ impl App {
     }
 
     fn action(&mut self, action: Action) {
-        if self.city_return.is_some() {
-            match action {
-                Action::City => self.toggle_city(),
-                Action::Camera => {
-                    self.camera.toggle_city();
-                    self.capture(self.camera.first_person());
-                }
-                Action::Frame => {
-                    self.capture(false);
-                    self.camera = Orbit::city(extent());
-                }
-                Action::Help => {
-                    self.help = !self.help;
-                    self.capture(false);
-                }
-                _ => {}
-            }
-            return;
-        }
         if self.lab.is_some() {
             self.table_action(action);
             return;
@@ -633,11 +519,6 @@ impl App {
         }
         match action {
             Action::Lab if self.watch.is_none() => self.open_table(),
-            Action::City if self.watch.is_none() => {
-                self.browsing = None;
-                self.toggle_city();
-            }
-            Action::City => {}
             Action::Lab | Action::Layout(_) => {}
             Action::Tray => {
                 self.hud.folded = !self.hud.folded;
@@ -658,11 +539,7 @@ impl App {
                 self.browsing = if self.browsing.is_some() {
                     None
                 } else {
-                    Some(if self.game.scene == Scene::Skyline {
-                        GalleryChoice::City
-                    } else {
-                        GalleryChoice::Tile(self.game.scene)
-                    })
+                    Some(self.game.scene)
                 };
                 self.drag = Drag::Idle;
                 self.arrow = [false; 4];
@@ -771,11 +648,7 @@ impl App {
             Drag::Slider(_) | Drag::Timeline => CursorIcon::EWResize,
             Drag::Pan | Drag::Orbit => CursorIcon::Move,
             _ => match self.hud.hit(self.mouse) {
-                Action::View
-                    if self.watch.is_some() || self.lab.is_some() || self.city_return.is_some() =>
-                {
-                    CursorIcon::Move
-                }
+                Action::View if self.watch.is_some() || self.lab.is_some() => CursorIcon::Move,
                 Action::View => CursorIcon::Crosshair,
                 Action::None => CursorIcon::Default,
                 Action::Change(_) | Action::Scrub => CursorIcon::EWResize,
@@ -849,9 +722,7 @@ impl EventHandler for App {
         if self.captured {
             let move_by = camera::travel(self.movement, dt, self.shift);
             if move_by != Vec3::ZERO {
-                if self.city_return.is_some() {
-                    self.camera.fly_city(move_by, self.precision, self.shift);
-                } else if let Some(w) = &self.watch {
+                if let Some(w) = &self.watch {
                     let frame = self.reel.sample(w.position).frame;
                     self.camera.fly_with(move_by, |a, b| frame.blocked(a, b));
                 } else {
@@ -863,9 +734,6 @@ impl EventHandler for App {
             let [left, right, up, down] = self.arrow.map(|v| if v { 1. } else { 0. });
             self.camera
                 .rotate(vec2(left - right, up - down) * dt * 160.);
-        }
-        if self.city_return.is_some() {
-            return;
         }
         if let Some(lab) = &mut self.lab {
             lab.update(dt);
@@ -927,13 +795,7 @@ impl EventHandler for App {
         let before = self.mouse;
         self.mouse = vec2(x, y) / scale();
         if self.browsing.is_some() && self.mouse != before {
-            let focus = match self.hud.hit(self.mouse) {
-                Action::Choose(Scene::Skyline) => Some(GalleryChoice::City),
-                Action::Choose(scene) => Some(GalleryChoice::Tile(scene)),
-                Action::City => Some(GalleryChoice::Tile(Scene::Skyline)),
-                _ => None,
-            };
-            if let Some(focus) = focus {
+            if let Action::Choose(focus) = self.hud.hit(self.mouse) {
                 self.browsing = Some(focus);
             }
         }
@@ -945,7 +807,7 @@ impl EventHandler for App {
         }
         if self.captured {
             match btn {
-                MouseButton::Left if self.city_return.is_none() => self.launch(extent() * 0.5),
+                MouseButton::Left => self.launch(extent() * 0.5),
                 MouseButton::Right => self.capture(false),
                 _ => {}
             }
@@ -980,11 +842,7 @@ impl EventHandler for App {
             self.drag = match btn {
                 MouseButton::Middle => Drag::Pan,
                 MouseButton::Left | MouseButton::Right if self.shift => Drag::Pan,
-                MouseButton::Left
-                    if self.watch.is_some() || self.lab.is_some() || self.city_return.is_some() =>
-                {
-                    Drag::Orbit
-                }
+                MouseButton::Left if self.watch.is_some() || self.lab.is_some() => Drag::Orbit,
                 MouseButton::Left => Drag::Pending(self.mouse),
                 MouseButton::Right => Drag::Orbit,
                 _ => Drag::Idle,
@@ -1025,7 +883,7 @@ impl EventHandler for App {
         } else {
             y
         };
-        if self.watch.is_some() || self.lab.is_some() || self.city_return.is_some() {
+        if self.watch.is_some() || self.lab.is_some() {
             if !self.camera.first_person() {
                 self.camera.zoom(ticks.clamp(-6., 6.));
             }
@@ -1045,10 +903,6 @@ impl EventHandler for App {
         }
         use KeyCode::*;
         self.shift = mods.shift || matches!(key, LeftShift | RightShift);
-        if self.city_return.is_some() {
-            self.city_key(key, mods, repeat);
-            return;
-        }
         if self.lab.is_some() {
             self.table_key(key, mods, repeat);
             return;
@@ -1074,11 +928,6 @@ impl EventHandler for App {
             return;
         }
         if self.help {
-            return;
-        }
-        if key == Y && !repeat && !mods.alt && !mods.logo && !mods.ctrl && self.watch.is_none() {
-            self.browsing = None;
-            self.action(Action::City);
             return;
         }
         if key == G
@@ -1139,12 +988,12 @@ impl EventHandler for App {
                     Detail::Fine => Detail::Standard,
                     Detail::Standard => Detail::Fine,
                 })),
-                Left => self.browsing = Some(focus.step(-1, 0)),
-                Right => self.browsing = Some(focus.step(1, 0)),
-                Up => self.browsing = Some(focus.step(0, -1)),
-                Down => self.browsing = Some(focus.step(0, 1)),
-                Home => self.browsing = Some(GalleryChoice::City),
-                Enter | KpEnter if !repeat => self.action(focus.action()),
+                Left => self.browsing = Some(ui::navigate(focus, -1, 0)),
+                Right => self.browsing = Some(ui::navigate(focus, 1, 0)),
+                Up => self.browsing = Some(ui::navigate(focus, 0, -1)),
+                Down => self.browsing = Some(ui::navigate(focus, 0, 1)),
+                Home => self.browsing = Some(Scene::Skyline),
+                Enter | KpEnter if !repeat => self.action(Action::Choose(focus)),
                 _ => {}
             }
             return;
@@ -1202,7 +1051,6 @@ impl EventHandler for App {
         }
     }
     fn key_up_event(&mut self, key: KeyCode, mods: KeyMods) {
-        self.precision = mods.ctrl && !matches!(key, KeyCode::LeftControl | KeyCode::RightControl);
         self.shift = mods.shift && !matches!(key, KeyCode::LeftShift | KeyCode::RightShift);
         if let Some(i) = Self::move_key(key) {
             self.movement[i] = false;
