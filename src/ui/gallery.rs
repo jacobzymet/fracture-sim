@@ -5,7 +5,7 @@ use super::*;
 // Validated against the generator below. Opening Scenes never constructs a
 // second city just to read a label or upload another preview texture.
 const BLOCKS: [usize; Scene::ALL.len()] = [
-    41_568, 16_364, 9_566, 189_390, 236_020, 267_620, 301_164, 1_075_444, 131_197, 102_840,
+    41_568, 16_364, 9_566, 189_390, 236_020, 267_620, 301_164, 2_656_550, 131_197, 102_840,
     164_840, 43_281,
 ];
 
@@ -63,25 +63,24 @@ impl Gallery {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GalleryChoice {
     City,
-    Sandbox(Scene),
+    Tile(Scene),
 }
 
 impl GalleryChoice {
     pub fn step(self, dx: isize, dy: isize) -> Self {
         match self {
-            Self::City if dy > 0 => Self::Sandbox(Scene::ALL[0]),
-            Self::City if dy < 0 => Self::Sandbox(Scene::ALL[11]),
+            Self::City if dy > 0 => Self::Tile(Scene::ALL[0]),
+            Self::City if dy < 0 => Self::Tile(Scene::ALL[11]),
             Self::City => Self::City,
-            Self::Sandbox(s) if (dy < 0 && s.index() < 4) || (dy > 0 && s.index() >= 8) => {
-                Self::City
-            }
-            Self::Sandbox(s) => Self::Sandbox(navigate(s, dx, dy)),
+            Self::Tile(s) if (dy < 0 && s.index() < 4) || (dy > 0 && s.index() >= 8) => Self::City,
+            Self::Tile(s) => Self::Tile(navigate(s, dx, dy)),
         }
     }
     pub fn action(self) -> Action {
         match self {
-            Self::City => Action::City,
-            Self::Sandbox(s) => Action::Choose(s),
+            Self::City => Action::Choose(Scene::Skyline),
+            Self::Tile(Scene::Skyline) => Action::City,
+            Self::Tile(s) => Action::Choose(s),
         }
     }
 }
@@ -113,8 +112,12 @@ impl Hud {
             .text("Scenes", x + pad, y + 31., 20., true, PAPER);
 
         let summary = match focus {
-            GalleryChoice::City => "View-only scenery".to_owned(),
-            GalleryChoice::Sandbox(scene) => {
+            GalleryChoice::City => format!(
+                "{} blocks",
+                thousands(BLOCKS[Scene::Skyline.index()] * selection.multiplier())
+            ),
+            GalleryChoice::Tile(Scene::Skyline) => "View-only scenery".to_owned(),
+            GalleryChoice::Tile(scene) => {
                 format!(
                     "{} blocks",
                     thousands(BLOCKS[scene.index()] * selection.multiplier())
@@ -163,7 +166,7 @@ impl Hud {
         self.paint.rect(x + pad, y + 61., w - 2. * pad, 1., LINE);
 
         let r = [x + pad, y + 72., w - 2. * pad, 62.];
-        self.hits.push((Action::City, r));
+        self.hits.push((GalleryChoice::City.action(), r));
         let focused = focus == GalleryChoice::City;
         let color = if focused {
             ACCENT
@@ -174,11 +177,12 @@ impl Hud {
         };
         let ink = if focused { BAR } else { PAPER };
         self.paint.pill(r, 7., color);
-        self.paint.city_preview([r[0] + 4., r[1] + 4., 86., 54.]);
+        self.paint
+            .city_preview([r[0] + 4., r[1] + 4., 86., 54.], true);
         self.paint
             .text("City Skyline", r[0] + 102., r[1] + 20., 18., true, ink);
         self.paint.text(
-            "Explore the city · no collisions",
+            "Playable block sandbox · 18 towers",
             r[0] + 102.,
             r[1] + 43.,
             12.,
@@ -186,8 +190,14 @@ impl Hud {
             if focused { BAR } else { QUIET },
         );
         self.paint
-            .text("Explore", right - 103., r[1] + 30., 14., true, ink);
-        self.keycap("Y", right - 26., r[1] + 31.);
+            .text("Play", right - 111., r[1] + 30., 14., true, ink);
+        self.paint.pill(
+            [right - 68., r[1] + 18., 54., 26.],
+            5.,
+            if focused { BAR } else { LINE },
+        );
+        self.paint
+            .centered("Enter", right - 41., r[1] + 31., 13., true, PAPER);
 
         for (i, label) in ["Classics", "High-rises", "Structures"]
             .into_iter()
@@ -201,15 +211,20 @@ impl Hud {
         for (i, scene) in Scene::ALL.into_iter().enumerate() {
             let [left, top, width, height] = gallery.entry(i);
             let r = [left - 4., top - 4., width + 8., height + 7.];
-            self.hits.push((Action::Choose(scene), r));
-            let active = scene == current;
-            let focused = focus == GalleryChoice::Sandbox(scene);
+            self.hits.push((GalleryChoice::Tile(scene).action(), r));
+            let viewing = scene == Scene::Skyline;
+            let active = scene == current && !viewing;
+            let focused = focus == GalleryChoice::Tile(scene);
             let compact = width < 178.;
             let photos = height - 28.;
             if focused || contains(r, mouse) {
                 self.paint.pill(r, 5., if focused { ACCENT } else { HOVER });
             }
-            self.paint.scene(i, [left, top, width, photos]);
+            if viewing {
+                self.paint.city_preview([left, top, width, photos], false);
+            } else {
+                self.paint.scene(i, [left, top, width, photos]);
+            }
             let name_ink = if focused { BAR } else { PAPER };
             let cy = top + photos + 14.;
             let mut tx = left + 2.;
@@ -221,9 +236,9 @@ impl Hud {
             self.paint.text(
                 if scene == Scene::Skyline {
                     if compact {
-                        "Block skyline"
+                        "Fly-through"
                     } else {
-                        "Skyline sandbox"
+                        "Skyline fly-through"
                     }
                 } else {
                     scene.name()
@@ -235,7 +250,11 @@ impl Hud {
                 name_ink,
             );
             if !compact {
-                let count = thousands(BLOCKS[i] * selection.multiplier());
+                let count = if viewing {
+                    "View only".to_owned()
+                } else {
+                    thousands(BLOCKS[i] * selection.multiplier())
+                };
                 self.paint.text(
                     &count,
                     left + width - 3. - self.paint.width(&count, 12., true),
@@ -297,14 +316,15 @@ mod tests {
                 let (w, h) = (width, height);
                 assert!(g.entry(0)[1] > y + 134.);
                 assert_eq!(
-                    GalleryChoice::Sandbox(Scene::ALL[0]).step(0, -1),
+                    GalleryChoice::Tile(Scene::ALL[0]).step(0, -1),
                     GalleryChoice::City
                 );
                 assert_eq!(
                     GalleryChoice::City.step(0, 1),
-                    GalleryChoice::Sandbox(Scene::ALL[0])
+                    GalleryChoice::Tile(Scene::ALL[0])
                 );
-                assert_eq!(GalleryChoice::City.action(), Action::City);
+                assert_eq!(GalleryChoice::City.action(), Action::Choose(Scene::Skyline));
+                assert_eq!(GalleryChoice::Tile(Scene::Skyline).action(), Action::City);
                 for i in 0..Scene::ALL.len() {
                     let [left, top, ew, eh] = g.entry(i);
                     assert!(left >= x + g.margin && left + ew <= x + w - g.margin);

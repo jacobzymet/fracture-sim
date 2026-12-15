@@ -48,7 +48,7 @@ impl Orbit {
             Scene::Tower => (0.59, 0.16),
             Scene::Spire => (0.68, 0.19),
             Scene::Skybridges => (0.42, 0.22),
-            Scene::Skyline => (0.49, 0.39),
+            Scene::Skyline => (0.40, 0.30),
             Scene::Aqueduct => (0.46, 0.23),
             Scene::Hangar => (0.56, 0.34),
             Scene::Rotunda => (0.39, 0.45),

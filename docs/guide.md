@@ -18,7 +18,7 @@ Use an up-to-date desktop OpenGL driver with instancing (OpenGL 3.3 or later). O
 
 Click anywhere on the structure, wait a moment, then press `L`. Select **First break** to pause as the blocks separate. Drag to orbit around that moment, then use **Back to live** to pick up where you left off. Hover over a control for a short explanation.
 
-Click the scene name or press `Tab`. Each preview is a real view of that scene. Use the up and down arrows to switch categories and left and right to browse within a category. Press `B` in the picker to switch block size, then `Enter` to open the highlighted scene. Try **Screen wall** for a first impact, **Balance** to watch a stack tumble, or **Skyline** to explore nine towers containing over 8.6 million blocks at Fine detail. **Fine** (the default) uses blocks half as wide, tall, and deep. The building keeps its size and gets eight times as many independently breakable cells. Choose **Standard** in the scene picker if you prefer a faster response on a slower computer. Select a preset to apply a change, or close the picker to cancel.
+Click the scene name or press `Tab`. Each preview is a real view of that scene. Use the up and down arrows to switch categories and left and right to browse within a category. Press `B` in the picker to switch block size, then `Enter` to open the highlighted scene. Try **Screen wall** for a first impact, **Balance** to watch a stack tumble, or **City Skyline** for the new playable arrangement of 18 abstract towers. **Fine** (the default) uses blocks half as wide, tall, and deep. The building keeps its size and gets eight times as many independently breakable cells. Choose **Standard** in the scene picker if you prefer a faster response on a slower computer. Select a preset to apply a change, or close the picker to cancel.
 
 | Action | Mouse / keyboard |
 | --- | --- |
@@ -67,7 +67,9 @@ The tabletop solves contacts twice per 90 Hz tick, or four times in the calibrat
 
 ## City Skyline
 
-Press `Tab` and pick the **City Skyline** preview at the top. The separate **Skyline sandbox** tile still opens the original block scene. `Y` opens the viewer directly. The fictional riverbanks have narrow spires, broad super-tall landmarks and low-rise blocks. The skyline is rendered scenery only, with no collision geometry or changes to the original Skyline simulation.
+Press `Tab` and pick **City Skyline** at the top to play in the 18-tower block city. Broad stepped shapes sit alongside extremely narrow spires. These are solid toy-block stacks, not models of real buildings. Choose **Standard** if loading or frame rate is a concern.
+
+**Skyline fly-through** is a separate, optional view with 190 fictional buildings and no physical interaction. Select it in the high-rises row or press `Y`.
 
 Hold **Shift** to cross town faster and **Ctrl** for precise movement while flying. `F` returns to the original overview, `V` switches between orbit and fly, and `Y` returns to the sandbox. The previous scene and camera stay in memory.
 
@@ -96,7 +98,7 @@ Replay stores the most recent launch in memory, starting just before the sphere 
 | 5 · North tower | `tower` | 236,020 | 1,888,160 | 1,683 |
 | 6 · The spire | `spire` | 267,620 | 2,140,960 | 2,177 |
 | 7 · Skybridges | `skybridges` | 301,164 | 2,409,312 | 2,429 |
-| 8 · Skyline | `skyline` | 1,075,444 | 8,603,552 | 8,423 |
+| 8 · City Skyline | `skyline` | 2,656,550 | 21,252,400 | — |
 | 9 · Aqueduct | `aqueduct` | 131,197 | 1,049,576 | 550 |
 | 10 · Vaulted hall | `hall` | 102,840 | 822,720 | 619 |
 | 11 · Rotunda | `rotunda` | 164,840 | 1,318,720 | 2,127 |
@@ -106,7 +108,7 @@ Replay stores the most recent launch in memory, starting just before the sphere 
 
 A grid stores every block. On an impact the simulator removes a local group of cells and checks which remaining bonds still connect to the base. Larger Fine scenes precompute these paths when the scene loads. Small changes then update just the affected paths and nearby collision and drawing surfaces, with a full search for large changes. Vertical paths carry support; sideways transfers are limited. A separate game rule compares a damaged layer with its original pattern. A narrow or badly one-sided remnant can release the upper stack even if one connection remains, and the freed pieces lean together as they begin to fall. Sections without a path fall in smaller groups near the impact and larger groups away from it. Rapier handles gravity, collision, friction, rotation and sleep at a fixed 90 ticks per simulated second. A slow display can slow simulation time rather than taking unstable long steps.
 
-Skyline's 8,603,552 fine cells are **not** 8.6 million independent moving rigid bodies. While anchored, adjacent blocks share collision boxes and larger drawing surfaces. The shader preserves every exposed cell joint. Skyline also keeps collision shapes and support data separate across the air gaps between towers. Damaging one tower does not force the other eight to repeat their support checks. Large falling groups can crack a second time when a collision abruptly slows them. Each new piece keeps its share of the original cells and mass, its orientation and its motion. This does not increase the Fractured or Unsupported counts. The contact solver handles up to 1,024 debris groups and 14 spheres. Beyond that budget, smaller fragments keep their geometry and continue to tumble on simpler paths until they reach the floor. Those visual fragments remain in the scene and replay, but don't interact with other bodies or count as **Awake**. Resetting the scene clears both kinds of debris. The figures use game units and a simplified support rule, not calibrated material properties or an engineering safety model.
+City Skyline's 21,252,400 fine cells are **not** 21 million independent moving rigid bodies. While anchored, adjacent blocks share collision boxes and larger drawing surfaces. The shader preserves every exposed cell joint. Skyline stores its separate lots independently to reduce work for large scenes. Large falling groups can crack a second time when a collision abruptly slows them. Each new piece keeps its share of the original cells and mass, its orientation and its motion. This does not increase the Fractured or Unsupported counts. The contact solver handles up to 1,024 debris groups and 14 spheres. Beyond that budget, smaller fragments keep their geometry and continue to tumble on simpler paths until they reach the floor. Those visual fragments remain in the scene and replay, but don't interact with other bodies or count as **Awake**. Resetting the scene clears both kinds of debris. The figures use game units and a simplified support rule, not calibrated material properties or an engineering safety model.
 
 ### Performance
 
