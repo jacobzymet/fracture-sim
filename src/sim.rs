@@ -3,6 +3,7 @@
 //! Only the anchored lattice participates in the bond rule in grid.rs.
 mod burst;
 mod carried;
+pub mod gravity;
 mod workers;
 use crate::grid::{noise, BlockBox, Grid, Scene};
 pub use burst::Burst;

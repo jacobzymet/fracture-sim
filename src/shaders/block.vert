@@ -31,6 +31,7 @@ void main() {
     vec2 spans = abs(Normal.x) * Size.yz + abs(Normal.y) * Size.zx + abs(Normal.z) * Size.xy;
     uv = Face * max(vec2(1.0),round(spans * Lot.w));
     kind = Placement.w;
+    if (kind > 6.5) uv = Face;
     shade = Size.w;
     gl_Position = ViewProj * vec4(world, 1.0);
     // At launch a stationary sphere can cover the entire viewport before

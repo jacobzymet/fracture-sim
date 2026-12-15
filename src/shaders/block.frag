@@ -81,6 +81,16 @@ void main() {
         paint = max(paint, marks * stripe(edge - 8.2, 0.11, max(pixel.x, pixel.y)));
         albedo = mix(albedo, vec3(0.88,0.71,0.39), paint * (0.54 + weather));
         albedo += 0.035 * grain;
+    } else if (kind > 6.5) {
+        // Glazed tile faces. Edge highlights travel with the tile rather
+        // than swimming through world-space texture as the pieces turn.
+        vec2 edge = min(uv, 1.0-uv) / max(fwidth(uv),vec2(0.00001));
+        float lip = 1.0-smoothstep(0.0,1.2,min(edge.x,edge.y));
+        albedo = kind < 7.5 ? vec3(0.91,0.856,0.757) :
+                (kind < 8.5 ? vec3(0.21,0.33,0.39) : vec3(0.96,0.536,0.207));
+        albedo *= 0.97 + 0.05 * materialNoise(uv * 45.0);
+        ao = 0.77 + 0.23 * smoothstep(0.0,0.7,world.y);
+        shine = lip * 0.095 + 0.21 * pow(max(dot(reflect(-view,n),Sun.xyz),0.0),26.0) * sun;
     } else if (kind > 5.5) {
         albedo = mix(vec3(0.54,0.49,0.41),vec3(0.96,0.59,0.19),shade);
         shine = 0.15 * shade * shade;

@@ -21,49 +21,6 @@ fn alpha([r, g, b, a]: Tint, t: f32) -> Tint {
 }
 
 impl Hud {
-    pub(super) fn replay_button(&mut self, s: &Status, p: Vec2, right: f32, left: f32) -> f32 {
-        let wide = right - left >= 106.;
-        let w = if wide { 98. } else { 68. };
-        let x = right - w - 4.;
-        let r = [x, 10., w, 36.];
-        let hovered = self.button(r, Action::Replay, p);
-        let ink = if !s.available {
-            QUIET
-        } else if hovered {
-            PAPER
-        } else {
-            ACCENT
-        };
-        self.paint.centered(
-            "Replay",
-            x + if wide { 35. } else { w * 0.5 },
-            27.,
-            14.,
-            true,
-            ink,
-        );
-        if wide {
-            self.paint.pill([x + 70., 18., 18., 20.], 3., LINE);
-            self.paint.centered("L", x + 79., 27.5, 11., true, PAPER);
-        }
-        x
-    }
-    pub(super) fn return_button(&mut self, s: &Status, p: Vec2) -> f32 {
-        let r = [12., 10., 141., 36.];
-        self.hits.push((Action::Replay, r));
-        self.paint
-            .pill(r, 5., if contains(r, p) { LINE } else { HOVER });
-        for d in [-1., 1.] {
-            self.paint.line([26., 28.], [31., 28. + d * 5.], 1.6, PAPER);
-        }
-        self.paint.line([26., 28.], [38., 28.], 1.6, PAPER);
-        self.paint.text("Back to live", 45., 27., 14., true, PAPER);
-        self.paint.pill([125., 18., 18., 20.], 3., LINE);
-        self.paint.centered("L", 134., 27.5, 11., true, PAPER);
-        self.paint
-            .centered(s.scene.name(), 214., 27., 14., true, QUIET);
-        275.
-    }
     pub(super) fn timeline(&mut self, replay: Transport, extent: Vec2, p: Vec2) {
         let w = extent.x;
         let y = extent.y - FOOT;
@@ -134,7 +91,14 @@ impl Hud {
     pub(super) fn guidance(&mut self, s: &Status, extent: Vec2, p: Vec2) {
         let hit = self.hit(p);
         let watching = s.replay.is_some();
+        let top = if watching {
+            extent.y - FOOT
+        } else {
+            panel(extent, self.folded)[1]
+        };
         let text = match hit {
+            Action::Tray if self.folded => Some("C   ·   Expand the controls"),
+            Action::Tray => Some("C   ·   Collapse the controls"),
             Action::Camera if s.first_person => Some("V   ·   Return to orbit"),
             Action::Camera => Some("V   ·   Switch to first person"),
             Action::Browse => Some("Tab   ·   Browse all 12 scenes"),
@@ -158,7 +122,8 @@ impl Hud {
             Action::FirstBreak => Some("Pause at the first fracture"),
             Action::Step if watching => Some("Period   ·   Next recorded frame"),
             Action::Step => Some("Period   ·   Pause and advance one tick"),
-            Action::Speed => Some("T   ·   Cycle playback speed"),
+            Action::Speed | Action::Rate(_) => Some("T   ·   Cycle playback speed"),
+            Action::Lab => Some("G   ·   Open a separate gravity tabletop"),
             Action::Effect(style) => Some(style.hint()),
             Action::Change(Param::Size) => Some("[ / ]   ·   Size     Right-click to restore"),
             Action::Change(Param::Velocity) => Some("J / K   ·   Speed     Right-click to restore"),
@@ -171,12 +136,8 @@ impl Hud {
             }
             let age = self.hovered.unwrap().1.elapsed().as_secs_f32();
             if age > 0.48 {
-                let low = p.y > extent.y - FOOT;
-                let cy = if low {
-                    extent.y - FOOT - 26.
-                } else {
-                    TOP + 26.
-                };
+                let low = p.y >= top;
+                let cy = if low { top - 26. } else { TOP + 26. };
                 self.label(text, p.x, cy, extent.x, ((age - 0.48) * 9.).min(1.));
                 return;
             }
@@ -184,12 +145,12 @@ impl Hud {
             self.hovered = None;
         }
         if let Some((message, t)) = s.notice {
-            self.label(message, extent.x * 0.5, extent.y - FOOT - 31., extent.x, t);
+            self.label(message, extent.x * 0.5, top - 28., extent.x, t);
         } else if s.first_person && !s.captured {
             self.label(
                 "Click to resume looking around     ·     V for orbit",
                 extent.x * 0.5,
-                extent.y - FOOT - 31.,
+                top - 28.,
                 extent.x,
                 1.,
             );
@@ -205,6 +166,22 @@ impl Hud {
             .pill([x, cy - 17., w, 34.], 5., alpha(BAR, 0.93 * t));
         self.paint
             .centered(text, x + w * 0.5, cy - 0.5, 13., true, alpha(PAPER, t));
+    }
+
+    pub(super) fn shortcut(
+        &mut self,
+        name: &str,
+        key: &str,
+        left: f32,
+        right: f32,
+        cy: f32,
+        size: f32,
+    ) {
+        self.paint.text(name, left, cy, size, false, QUIET);
+        let w = (self.paint.width(key, size - 1., true) + 16.).max(26.);
+        self.paint.pill([right - w, cy - 11., w, 22.], 4., HOVER);
+        self.paint
+            .centered(key, right - w * 0.5, cy, size - 1., true, PAPER);
     }
 
     pub(super) fn help(&mut self, extent: Vec2, mouse: Vec2, watching: bool) {
@@ -248,7 +225,11 @@ impl Hud {
             ("Free the mouse", "Esc or right-click"),
             ("Resume mouse look", "Click in view"),
             ("Frame the scene", "F"),
-            ("Hide the interface", "H"),
+            if watching {
+                ("Hide the interface", "H")
+            } else {
+                ("Collapse tray / hide interface", "C / H")
+            },
             ("Show / close controls", "? or F1"),
         ];
         let live = [
@@ -259,7 +240,7 @@ impl Hud {
             ("Pause and step", "Period"),
             ("Slow time", "T"),
             ("Instant replay", "L"),
-            ("Choose / cycle scenes", "Tab / Page Up or Down"),
+            ("Scenes / gravity tabletop", "Tab / G"),
             ("Burst off / 1 / 2 / 3", "B"),
             ("Rebuild / start over", "R / Shift + R"),
         ];
@@ -290,15 +271,9 @@ impl Hud {
             let step = (h - 137.) / 9.;
             for (row, (name, key)) in rows.into_iter().enumerate() {
                 let cy = y + 110. + row as f32 * step;
-                self.paint.text(name, left, cy, size, false, QUIET);
-                self.paint.text(
-                    key,
-                    right - self.paint.width(key, size, true),
-                    cy,
-                    size,
-                    true,
-                    PAPER,
-                );
+                if !key.is_empty() {
+                    self.shortcut(name, key, left, right, cy, size);
+                }
             }
         }
         if watching {
