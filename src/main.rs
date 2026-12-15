@@ -718,6 +718,11 @@ impl EventHandler for App {
         }
         let before = self.mouse;
         self.mouse = vec2(x, y) / scale();
+        if self.browsing.is_some() && self.mouse != before {
+            if let Action::Choose(scene) = self.hud.hit(self.mouse) {
+                self.browsing = Some(scene);
+            }
+        }
         self.handle_drag(self.mouse - before);
     }
     fn mouse_button_down_event(&mut self, btn: MouseButton, x: f32, y: f32) {

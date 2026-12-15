@@ -1,4 +1,6 @@
 use crate::paint::{Paint, Tint};
+mod gallery;
+pub use gallery::navigate;
 mod table;
 mod toolbar;
 mod transport;
@@ -136,57 +138,6 @@ fn thousands(n: usize) -> String {
 
 pub fn scale(extent: Vec2, dpi: f32) -> f32 {
     dpi.min(extent.x / 780.).min(extent.y / 440.).max(0.01)
-}
-
-// Validated against the generator below. Opening Scenes never constructs a
-// second city just to read a label or upload another preview texture.
-const BLOCKS: [usize; Scene::ALL.len()] = [
-    41_568, 16_364, 9_566, 189_390, 236_020, 267_620, 301_164, 1_075_444, 131_197, 102_840,
-    164_840, 43_281,
-];
-
-#[derive(Clone, Copy)]
-struct Gallery {
-    bounds: Rect,
-    row: f32,
-    column: f32,
-    margin: f32,
-    footer: bool,
-}
-impl Gallery {
-    fn new(extent: Vec2) -> Self {
-        let w = (extent.x - 56.).clamp(742., 1000.);
-        let h = (extent.y - 64.).clamp(390., 636.);
-        let x = ((extent.x - w) * 0.5).floor();
-        let y = ((extent.y - h) * 0.5).floor();
-        let footer = h >= 480.;
-        let margin = if w > 860. { 26. } else { 22. };
-        let column = ((w - margin * 2. + 12.) / 3.).floor();
-        let row = ((h - 99. - if footer { 47. } else { 16. }) / 4.).floor();
-        Self {
-            bounds: [x, y, w, h],
-            row,
-            column,
-            margin,
-            footer,
-        }
-    }
-    fn entry(self, index: usize) -> Rect {
-        let [x, y, _, _] = self.bounds;
-        [
-            x + self.margin + (index / 4) as f32 * self.column,
-            y + 97. + (index % 4) as f32 * self.row,
-            self.column - 12.,
-            self.row - 6.,
-        ]
-    }
-}
-
-pub fn navigate(focus: Scene, dx: isize, dy: isize) -> Scene {
-    let i = focus.index() as isize;
-    let col = (i / 4 + dx).rem_euclid(3);
-    let row = (i % 4 + dy).rem_euclid(4);
-    Scene::ALL[(col * 4 + row) as usize]
 }
 
 #[derive(Clone, Copy)]
@@ -422,170 +373,6 @@ impl Hud {
         }
     }
 
-    fn browser(
-        &mut self,
-        extent: Vec2,
-        mouse: Vec2,
-        current: Scene,
-        focus: Scene,
-        selection: Detail,
-    ) {
-        let gallery = Gallery::new(extent);
-        let [x, y, w, h] = gallery.bounds;
-        let pad = gallery.margin;
-        self.hits
-            .push((Action::Browse, [0., 0., extent.x, extent.y]));
-        self.hits.push((Action::None, gallery.bounds));
-        self.paint
-            .rect(0., 0., extent.x, extent.y, [0.035, 0.04, 0.05, 0.50]);
-        self.paint.pill(gallery.bounds, 10., BAR);
-        self.paint
-            .text("Scenes", x + pad, y + 31., 20., true, PAPER);
-        self.paint.text(
-            if selection == Detail::Fine {
-                "Half-size blocks · 8× the count"
-            } else {
-                "Larger blocks · lighter simulation"
-            },
-            x + pad + 89.,
-            y + 32.,
-            13.,
-            false,
-            QUIET,
-        );
-        let right = x + w - pad;
-        self.paint
-            .text("Block size", right - 342., y + 31., 13., false, QUIET);
-        self.paint.pill([right - 369., y + 21., 19., 21.], 3., LINE);
-        self.paint
-            .centered("B", right - 359.5, y + 31.5, 12., true, PAPER);
-        let sx = right - 254.;
-        self.paint
-            .pill([sx, y + 12., 195., 38.], 5., [0.065, 0.076, 0.085, 1.]);
-        for (detail, label, start, width) in [
-            (Detail::Standard, "Standard", 2., 104.),
-            (Detail::Fine, "Fine", 107., 86.),
-        ] {
-            let r = [sx + start, y + 14., width, 34.];
-            let on = selection == detail;
-            self.hits.push((Action::Detail(detail), r));
-            if on || contains(r, mouse) {
-                self.paint.pill(r, 4., if on { LINE } else { HOVER });
-            }
-            self.paint.centered(
-                label,
-                r[0] + width * 0.5,
-                y + 31.,
-                14.,
-                true,
-                if on { ACCENT } else { PAPER },
-            );
-        }
-        self.button([right - 36., y + 13., 36., 36.], Action::Browse, mouse);
-        for direction in [-1., 1.] {
-            self.paint.line(
-                [right - 24., y + 31. - direction * 6.],
-                [right - 12., y + 31. + direction * 6.],
-                1.7,
-                PAPER,
-            );
-        }
-        self.paint.rect(x + pad, y + 61., w - 2. * pad, 1., LINE);
-        for (i, label) in ["Classics", "High-rises", "Structures"].iter().enumerate() {
-            self.paint.text(
-                label,
-                x + pad + i as f32 * gallery.column,
-                y + 81.,
-                14.,
-                true,
-                QUIET,
-            );
-        }
-        let compact = gallery.column < 264.;
-        for (i, scene) in Scene::ALL.into_iter().enumerate() {
-            let [left, top, width, height] = gallery.entry(i);
-            let r = [left, top, width, height];
-            self.hits.push((Action::Choose(scene), r));
-            let active = scene == current;
-            let over = contains(r, mouse);
-            let focused = scene == focus;
-            if focused {
-                self.paint.pill(r, 5., ACCENT);
-            }
-            let fill = if over || focused {
-                HOVER
-            } else {
-                [0.126, 0.139, 0.151, 1.]
-            };
-            self.paint
-                .pill([left + 1.5, top + 1.5, width - 3., height - 3.], 4., fill);
-            let tw = ((height - 12.) * 1.6)
-                .min(width - if compact { 127. } else { 144. })
-                .round();
-            let cy = top + height * 0.5;
-            self.paint.scene(
-                i,
-                [left + 7., (cy - tw / 3.2).round(), tw, (tw / 1.6).round()],
-            );
-            let tx = left + tw + if compact { 16. } else { 20. };
-            let detail = height >= 85. && width >= 264.;
-            self.paint.text(
-                scene.name(),
-                tx,
-                cy - if detail { 19. } else { 10. },
-                if compact { 14. } else { 16. },
-                true,
-                if active { ACCENT } else { PAPER },
-            );
-            let count = thousands(BLOCKS[i] * selection.multiplier());
-            self.paint.text(
-                &format!("{count} blocks"),
-                tx,
-                cy + if detail { 3. } else { 11. },
-                if compact { 12. } else { 13. },
-                false,
-                QUIET,
-            );
-            if detail {
-                let note = [
-                    "Open floors",
-                    "Raised crossing",
-                    "Solid panels",
-                    "Stepped floors",
-                    "Vertical fins",
-                    "Stepped crown",
-                    "Linked towers",
-                    "Nine towers",
-                    "Two tiers of arches",
-                    "Curved roof",
-                    "Circular galleries",
-                    "Stacked slabs",
-                ][i];
-                self.paint.text(note, tx, cy + 23., 12., false, QUIET);
-            }
-        }
-        if gallery.footer {
-            let footer_y = y + h - 24.;
-            self.paint.text(
-                "Arrows to browse     ·     Enter to open     ·     Esc to cancel",
-                x + pad,
-                footer_y,
-                13.,
-                false,
-                QUIET,
-            );
-            let now = format!("Current: {}", current.name());
-            self.paint.text(
-                &now,
-                right - self.paint.width(&now, 13., true),
-                footer_y,
-                13.,
-                true,
-                ACCENT,
-            );
-        }
-    }
-
     pub fn draw(
         &mut self,
         ctx: &mut Context,
@@ -595,23 +382,23 @@ impl Hud {
         target: Option<RenderPass>,
     ) {
         self.hits.clear();
-        if !s.hidden {
+        // A modal owns the entire input surface. Keep the paused scene
+        // behind it without dimmed buttons poking through at its edges.
+        if !s.hidden && !s.show_help && s.browsing.is_none() {
             self.header(s, extent.x, mouse);
             if let Some(replay) = s.replay {
                 self.timeline(replay, extent, mouse);
             } else {
                 self.footer(s, extent, mouse);
             }
-            if !s.show_help && s.browsing.is_none() {
-                self.guidance(s, extent, mouse);
-            } else {
-                self.hovered = None;
-            }
+            self.guidance(s, extent, mouse);
             if s.captured {
                 let c = extent * 0.5;
                 self.paint.disc(c.x, c.y, 2.9, [0.05, 0.05, 0.08, 0.68]);
                 self.paint.disc(c.x, c.y, 1.5, PAPER);
             }
+        } else {
+            self.hovered = None;
         }
         if let Some(focus) = s.browsing {
             self.browser(extent, mouse, s.scene, focus, s.selection);
@@ -656,32 +443,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn gallery_counts_and_keyboard_order_match_their_scenes() {
-        for (i, scene) in Scene::ALL.into_iter().enumerate() {
-            assert_eq!(BLOCKS[i], scene.build().count());
-            assert_eq!(navigate(navigate(scene, 0, -1), 0, 1), scene);
-            assert_eq!(navigate(navigate(scene, 1, 0), -1, 0), scene);
-            assert_eq!(navigate(scene, 0, -1).index() / 4, i / 4);
-            assert_eq!(navigate(scene, 1, 0).index() % 4, i % 4);
-        }
-    }
-    #[test]
-    fn gallery_layout_has_room_for_every_thumbnail() {
-        for w in (780..=1450).step_by(7) {
-            for h in (440..=1000).step_by(9) {
-                let g = Gallery::new(vec2(w as f32, h as f32));
-                let [x, y, w, h] = g.bounds;
-                assert!(x >= 0. && y >= 0.);
-                for i in 0..Scene::ALL.len() {
-                    let [left, top, ew, eh] = g.entry(i);
-                    assert!(left >= x + g.margin && left + ew <= x + w - g.margin);
-                    assert!(top >= y + 95. && top + eh <= y + h - if g.footer { 45. } else { 15. });
-                    assert!(ew >= 220. && eh >= 60.);
-                }
-            }
-        }
-    }
     #[test]
     fn layout_keeps_a_minimum_logical_area() {
         for (w, h, dpi) in [(1440., 900., 1.), (1200., 800., 2.), (660., 400., 1.)] {
