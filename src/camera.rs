@@ -34,6 +34,7 @@ pub struct Orbit {
     pub distance: f32,
     home: f32,
     flight: Option<Flight>,
+    city: bool,
     pub fitted: Option<Vec2>,
 }
 
@@ -60,9 +61,51 @@ impl Orbit {
             Arrangement::Spiral => (0.12, 0.81),
             Arrangement::Balance => (0.42, 0.26),
             Arrangement::Cascade => (0.37, 0.27),
+            Arrangement::Ballast => (0.11, 0.22),
         };
         Self::fit(layout.dimensions(), extent, yaw, pitch)
     }
+    pub fn city(extent: Vec2) -> Self {
+        // Frame the tall foreground cluster without treating empty air
+        // above the outskirts as part of the visible silhouette.
+        let mut orbit = Self::fit(
+            crate::city::SIZE * vec3(0.84, 0.86, 0.84),
+            extent,
+            0.52,
+            0.31,
+        );
+        orbit.city = true;
+        orbit
+    }
+    pub fn toggle_city(&mut self) {
+        self.flight = if self.flight.is_some() {
+            None
+        } else {
+            Some(Flight {
+                eye: self.eye(),
+                yaw: self.yaw,
+                pitch: self.pitch,
+            })
+        }
+    }
+    pub fn fly_city(&mut self, move_by: Vec3, precision: bool, boost: bool) {
+        let forward = -self.out();
+        let right = forward.cross(Vec3::Y).normalize();
+        if let Some(view) = &mut self.flight {
+            let multiplier = if precision {
+                0.65
+            } else if boost {
+                3.1
+            } else {
+                2.9
+            };
+            let delta = (right * move_by.x + Vec3::Y * move_by.y + forward * move_by.z)
+                .clamp_length_max(move_by.length());
+            view.eye = (view.eye + delta * multiplier)
+                .clamp(vec3(-3500., 1., -3500.), vec3(3500., 2400., 3500.));
+        }
+    }
+
     fn fit(size: Vec3, extent: Vec2, yaw: f32, pitch: f32) -> Self {
         let aspect = extent.x / extent.y;
         let vertical = crate::ui::vertical_fit(extent.y);
@@ -74,6 +117,7 @@ impl Orbit {
             distance: 1.,
             home: 1.,
             flight: None,
+            city: false,
             fitted: Some(extent),
         };
         let out = orbit.out();
@@ -176,8 +220,12 @@ impl Orbit {
     }
     pub fn view_proj(&self, aspect: f32) -> Mat4 {
         let near = if self.first_person() { 0.12 } else { NEAR };
-        Mat4::perspective_rh_gl(self.fov(), aspect.max(0.01), near, FAR)
-            * Mat4::look_to_rh(self.eye(), -self.out(), Vec3::Y)
+        Mat4::perspective_rh_gl(
+            self.fov(),
+            aspect.max(0.01),
+            near,
+            if self.city { 9200. } else { FAR },
+        ) * Mat4::look_to_rh(self.eye(), -self.out(), Vec3::Y)
     }
     pub fn ray(&self, screen: Vec2, extent: Vec2) -> Vec3 {
         let ndc = (screen / extent * 2. - 1.) * vec2(1., -1.);
@@ -386,6 +434,29 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod city_camera_tests {
+    use super::*;
+    #[test]
+    fn city_flight_respects_speed_mode_and_never_moves_the_saved_view() {
+        let base = Orbit::city(vec2(1280., 800.));
+        let mut moved = base;
+        let eye = base.eye();
+        let directions = [false, false, false, false, true, false];
+        for (shift, ctrl, want) in [
+            (false, true, 31.2),
+            (false, false, 139.2),
+            (true, false, 483.6),
+        ] {
+            moved.toggle_city();
+            moved.fly_city(travel(directions, 1., shift), ctrl, shift);
+            assert!(((moved.eye() - eye).length() - want).abs() < 0.001);
+            moved.toggle_city();
+            assert_eq!(moved.eye(), eye);
         }
     }
 }

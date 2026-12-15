@@ -40,3 +40,35 @@ pub fn foreground() -> bool {
 pub fn foreground() -> bool {
     true
 }
+
+/// The pinned macOS backend reports occlusion internally but doesn't expose
+/// the Miniquad minimize callback. AppKit's minimized state is distinct from
+/// being covered by another window or losing keyboard focus.
+#[cfg(target_os = "macos")]
+pub fn minimized() -> bool {
+    use miniquad::native::apple::frameworks::{class, msg_send, sel, sel_impl, ObjcId, BOOL, NO};
+
+    // SAFETY: called on the AppKit thread. The NSArray and window objects
+    // stay borrowed only for synchronous messages during this poll.
+    unsafe {
+        let app: ObjcId = msg_send![class!(NSApplication), sharedApplication];
+        let windows: ObjcId = msg_send![app, windows];
+        let count: usize = msg_send![windows, count];
+        let mut miniaturized = false;
+        for i in 0..count {
+            let window: ObjcId = msg_send![windows, objectAtIndex:i];
+            let mini: BOOL = msg_send![window, isMiniaturized];
+            let visible: BOOL = msg_send![window, isVisible];
+            if visible != NO && mini == NO {
+                return false;
+            }
+            miniaturized |= mini != NO;
+        }
+        miniaturized
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn minimized() -> bool {
+    false
+}

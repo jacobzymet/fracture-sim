@@ -1,5 +1,7 @@
 use crate::paint::{Paint, Tint};
+mod city;
 mod gallery;
+pub use city::CityStatus;
 pub use gallery::navigate;
 mod table;
 mod toolbar;
@@ -96,6 +98,7 @@ pub enum Action {
     Speed,
     Rate(usize),
     Lab,
+    City,
     Layout(Arrangement),
     Tray,
     Change(Param),
@@ -432,6 +435,9 @@ impl Hud {
         // behind it without dimmed buttons poking through at its edges.
         if !s.hidden && !s.show_help && s.browsing.is_none() {
             self.header(s, extent.x, mouse);
+            if s.scene == Scene::Skyline && s.replay.is_none() && !s.captured {
+                self.city_link(mouse);
+            }
             if let Some(replay) = s.replay {
                 self.timeline(replay, extent, mouse);
             } else {
