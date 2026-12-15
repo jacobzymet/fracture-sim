@@ -12,10 +12,17 @@ pub enum Arrangement {
     Balance,
     Cascade,
     Ballast,
+    Drop,
 }
 
 impl Arrangement {
-    pub const ALL: [Self; 4] = [Self::Spiral, Self::Balance, Self::Cascade, Self::Ballast];
+    pub const ALL: [Self; 5] = [
+        Self::Spiral,
+        Self::Balance,
+        Self::Cascade,
+        Self::Ballast,
+        Self::Drop,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -23,6 +30,7 @@ impl Arrangement {
             Self::Balance => "Seesaw",
             Self::Cascade => "Cascade",
             Self::Ballast => "Ballast",
+            Self::Drop => "Drop",
         }
     }
 
@@ -32,6 +40,7 @@ impl Arrangement {
             Self::Balance => vec3(29., 14., 12.),
             Self::Cascade => vec3(28., 22., 14.),
             Self::Ballast => vec3(20., 7.7, 8.),
+            Self::Drop => vec3(23., 12., 10.),
         }
     }
 }
@@ -95,6 +104,11 @@ impl Table {
     // At most 24 s × 90 Hz × 96 bodies × 28 B, below 6 MiB for the
     // current arrangements. Scrubbing never changes the contact state.
     const MAX_TICKS: usize = 24 * 90;
+    const DROP_SCALE: f32 = 4.;
+    const EARTH_GRAVITY: f32 = 9.80665;
+    const DROP_HEIGHT: f32 = 2.4;
+    const SUPPORT_Y: f32 = 0.74;
+    const CUBE: f32 = 1.7;
 
     pub fn new(arrangement: Arrangement) -> Self {
         let mut me = Self {
@@ -126,6 +140,7 @@ impl Table {
             Arrangement::Balance => me.seesaw(),
             Arrangement::Cascade => me.cascade(),
             Arrangement::Ballast => me.ballast(),
+            Arrangement::Drop => me.drop(),
         }
         me.poses.reserve_exact(me.actors.len() * 128);
         me.record();
@@ -363,6 +378,74 @@ impl Table {
         }
     }
 
+    fn drop(&mut self) {
+        // Release both rigid toy blocks from rest at the same measured
+        // height. Same shape, different masses. The pads affect rebound
+        // only; no initial push, scripted pose, or air resistance.
+        for (i, x) in [-5.6, 5.6].into_iter().enumerate() {
+            let pad = vec3(9.6, Self::SUPPORT_Y, 8.6);
+            let p = vec3(x, pad.y * 0.5, 0.);
+            let pad_body = self
+                .bodies
+                .insert(RigidBodyBuilder::fixed().translation(na_vec(p)).build());
+            let half = pad * 0.5;
+            self.colliders.insert_with_parent(
+                ColliderBuilder::cuboid(half.x, half.y, half.z)
+                    .friction(0.75)
+                    .restitution([0.16, 0.62][i])
+                    .restitution_combine_rule(CoefficientCombineRule::Max)
+                    .build(),
+                pad_body,
+                &mut self.bodies,
+            );
+            self.fixtures.push((
+                Pose {
+                    center: p,
+                    rotation: Quat::IDENTITY.to_array(),
+                },
+                pad,
+                [1, 2][i],
+            ));
+            // Low tray walls keep rolling blocks on the visible pads.
+            // Their sides are far from the initial contact patch.
+            for side in [-1., 1.] {
+                for (at, size) in [
+                    (vec3(x + side * 4.6, 1.53, 0.), vec3(0.28, 1.68, 8.6)),
+                    (vec3(x, 1.53, side * 4.16), vec3(9.02, 1.68, 0.28)),
+                ] {
+                    self.tile(at, size, Quat::IDENTITY, 1, false);
+                }
+            }
+            let size = Vec3::splat(Self::CUBE);
+            let y = Self::SUPPORT_Y + Self::CUBE * 0.5 + Self::DROP_HEIGHT * Self::DROP_SCALE;
+            let body = self.bodies.insert(
+                RigidBodyBuilder::dynamic()
+                    .translation(Vector::new(x, y, 0.))
+                    .ccd_enabled(true)
+                    .build(),
+            );
+            self.colliders.insert_with_parent(
+                ColliderBuilder::cuboid(size.x * 0.5, size.y * 0.5, size.z * 0.5)
+                    .density([0.54, 5.4][i])
+                    .friction(0.70)
+                    .restitution(0.)
+                    .build(),
+                body,
+                &mut self.bodies,
+            );
+            self.actors.push(Body {
+                handle: body,
+                local_com: Vec3::ZERO,
+            });
+            self.tiles.push(Tile {
+                size,
+                color: [0, 1][i],
+                local: Vec3::ZERO,
+                pose: i,
+            });
+        }
+    }
+
     fn record(&mut self) {
         self.poses.extend(self.actors.iter().map(|actor| {
             let b = &self.bodies[actor.handle];
@@ -387,14 +470,21 @@ impl Table {
     }
 
     fn integrate(&mut self) {
+        let drop = self.arrangement == Arrangement::Drop;
+        let substeps = if drop { 4 } else { 2 };
+        let gravity = if drop {
+            Self::DROP_SCALE * Self::EARTH_GRAVITY
+        } else {
+            32.
+        };
         let parameters = IntegrationParameters {
-            dt: DT * 0.5,
+            dt: DT / substeps as f32,
             num_solver_iterations: std::num::NonZeroUsize::new(6).unwrap(),
             ..IntegrationParameters::default()
         };
-        for _ in 0..2 {
+        for _ in 0..substeps {
             self.pipeline.step(
-                &Vector::new(0., -32., 0.),
+                &Vector::new(0., -gravity, 0.),
                 &parameters,
                 &mut self.islands,
                 &mut self.broad,
@@ -583,6 +673,48 @@ mod tests {
         assert_eq!(
             t.recorded_bytes(),
             t.frames * 2 * std::mem::size_of::<Pose>()
+        );
+    }
+
+    #[test]
+    fn calibrated_drop_matches_gravity_and_bounce_before_settling() {
+        let mut t = Table::new(Arrangement::Drop);
+        for _ in 0..720 {
+            t.advance();
+        }
+        let floor = Table::SUPPORT_Y + Table::CUBE * 0.5;
+        assert!(t.at_end());
+        let height = |step, i: usize| (t.frame(step)[i].center.y - floor) / Table::DROP_SCALE;
+        let g = Table::EARTH_GRAVITY;
+        let mut worst = 0_f32;
+        for i in 1..=54 {
+            let time = i as f32 * DT;
+            let exact = Table::DROP_HEIGHT - 0.5 * g * time * time;
+            worst = worst.max((height(i, 0) - exact).abs());
+            assert!((height(i, 0) - height(i, 1)).abs() < 0.0001);
+        }
+        assert!(worst <= 0.009, "maximum trajectory error: {worst}");
+        let expected_contact = (2. * Table::DROP_HEIGHT / g).sqrt();
+        let contact = (1..=t.last())
+            .find(|&i| height(i, 1) > height(i - 1, 1))
+            .unwrap()
+            - 1;
+        let actual_contact = contact as f32 * DT;
+        assert!((actual_contact - expected_contact).abs() < 0.015);
+        let high = (contact + 1..contact + 89)
+            .map(|i| height(i, 1))
+            .fold(0., f32::max);
+        let low = (contact + 1..contact + 89)
+            .map(|i| height(i, 0))
+            .fold(0., f32::max);
+        eprintln!("drop: worst fall error {worst:.5} m; contact {actual_contact:.3}s vs {expected_contact:.3}s; rebound {low:.3}/{high:.3} m");
+        assert!((high - 0.62_f32.powi(2) * Table::DROP_HEIGHT).abs() < 0.10);
+        assert!((low - 0.16_f32.powi(2) * Table::DROP_HEIGHT).abs() < 0.035);
+        assert!(
+            height(t.last(), 0).abs() < 0.012 && height(t.last(), 1).abs() < 0.012,
+            "at rest: {:.4}, {:.4}",
+            height(t.last(), 0),
+            height(t.last(), 1)
         );
     }
 

@@ -57,11 +57,13 @@ Speed and Weight are independent game multipliers for the **next** sphere. Click
 
 ## Gravity tabletop
 
-Press `G` for a separate tabletop. Press `Space` to play. Try the domino spiral (`1`), a seesaw with two balanced stacks and one loose tile (`2`), a cascade of 72 blocks (`3`), or two weighted frames (`4`). In Ballast, both frames have the same size, tilt and total mass. One carries its ballast at the center, the other off to one side. The amber dots follow each computed center of mass. Only the floor, ramps and their stands are fixed. The tiles move through gravity and contact, not scripted animation.
+Press `G` for a separate tabletop. Press `Space` to play. Try the domino spiral (`1`), a seesaw with two balanced stacks and one loose tile (`2`), a cascade of 72 blocks (`3`), two weighted frames (`4`), or a measured drop (`5`). In Ballast, both frames have the same size, tilt and total mass. One carries its ballast at the center, the other off to one side. The amber dots follow each computed center of mass. Only the floor, ramps, stands and pads are fixed.
+
+In **Drop**, two toy cubes with a tenfold mass difference fall 2.4 metres from rest. Gravity is 9.80665 m/s², with no drag. They land together, but one pad returns more energy than the other, so the bounces separate. The tray rims catch the cubes as they roll to rest. The release-to-contact calculation predicts 0.700 seconds; tests measure the same time to the nearest frame. Before contact, the largest tested error is 1.4 millimetres. This is a controlled toy experiment, not a material model for the sandbox. The tiles move through gravity and contact, not scripted animation.
 
 Drag to orbit, Shift-drag to pan, and press `F` to fit. Slow down with `T`, scrub the bottom track to pause, or press `,` and `.` to step through individual frames. `R` rewinds the run without discarding the recording. Choosing a layout starts a fresh run. Your sandbox waits unchanged until you return with `G` or **Sandbox**.
 
-The tabletop solves contacts twice per 90 Hz tick. It stores each dynamic body's transform once per tick, in a packed 28-byte record, until the pieces settle or the recording reaches 24 seconds. Fixed pieces do not consume history and each part of a rigid assembly shares one recorded pose. The tabletop runs on a dedicated single-worker pool. The main sandbox still uses its original solver. Replaying restores those transforms rather than repeating the calculation. Between ticks, the renderer smooths tile positions and rotations. In the main sandbox it also smooths compatible block poses, but snaps to the new state when the arrangement changes. Drawn poses never change simulation results.
+The tabletop solves contacts twice per 90 Hz tick, or four times in the calibrated drop. It stores each dynamic body's transform once per tick, in a packed 28-byte record, until the pieces settle or the recording reaches 24 seconds. Fixed pieces do not consume history and each part of a rigid assembly shares one recorded pose. The tabletop runs on a dedicated single-worker pool. The main sandbox still uses its original solver. Replaying restores those transforms rather than repeating the calculation. Between ticks, the renderer smooths tile positions and rotations. In the main sandbox it also smooths compatible block poses, but snaps to the new state when the arrangement changes. Drawn poses never change simulation results.
 
 ## City Skyline
 
@@ -108,7 +110,15 @@ Skyline's 8,603,552 fine cells are **not** 8.6 million independent moving rigid 
 
 ### Performance
 
-For a local CPU benchmark of the passive scenes, run `cargo run --release --locked --example gravity_profile -- 8`. This reports median and 95th-percentile tick times in microseconds after 32 warm-up ticks, without creating a window.
+For a local CPU benchmark of the passive scenes, run `cargo run --release --locked --example gravity_profile -- 8`. This reports median and 95th-percentile tick times in microseconds after 32 warm-up ticks, without creating a window. In an A/B comparison against `e3f06d5` on a Linux Xeon cloud machine pinned to two logical CPUs, the median of three five-repeat batches was:
+
+| Passive scene | Median tick before → after | 95th percentile before → after |
+| --- | ---: | ---: |
+| Dominoes | 242 → 206 µs | 762 → 604 µs |
+| Seesaw | 651 → 550 µs | 2,669 → 1,180 µs |
+| Cascade | 721 → 601 µs | 1,733 → 1,402 µs |
+
+Host scheduling and contact order vary. These are CPU timings for the passive scenes, not gameplay FPS or measurements from a Windows or Mac GPU.
 
 On a machine with two or more available CPU cores, scene preparation and the physics solver share two worker threads. Separate groups of blocks can run in parallel. A pile that is all touching may still require mostly sequential work. Larger grids reuse matching layers and only revisit the parts where paths can change. Skyline builds its individual lots in parallel rather than refining all the empty streets as well.
 

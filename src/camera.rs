@@ -62,6 +62,7 @@ impl Orbit {
             Arrangement::Balance => (0.42, 0.26),
             Arrangement::Cascade => (0.37, 0.27),
             Arrangement::Ballast => (0.11, 0.22),
+            Arrangement::Drop => (0.18, 0.16),
         };
         Self::fit(layout.dimensions(), extent, yaw, pitch)
     }

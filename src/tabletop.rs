@@ -192,6 +192,7 @@ impl App {
             Key2 => self.table_action(Action::Layout(Arrangement::Balance)),
             Key3 => self.table_action(Action::Layout(Arrangement::Cascade)),
             Key4 => self.table_action(Action::Layout(Arrangement::Ballast)),
+            Key5 => self.table_action(Action::Layout(Arrangement::Drop)),
             _ => {}
         }
     }

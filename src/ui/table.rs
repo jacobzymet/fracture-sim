@@ -15,7 +15,7 @@ pub struct TableStatus {
 }
 
 fn timeline(width: f32) -> (f32, f32) {
-    let start = if width >= 930. { 488. } else { 410. };
+    let start = if width >= 930. { 488. } else { 424. };
     (start, width - start - 118.)
 }
 
@@ -66,7 +66,7 @@ impl Hud {
             self.hits.push((Action::None, [0., y, w, FOOT]));
             self.paint.rect(0., y, w, FOOT, BAR);
             let cy = y + FOOT * 0.5;
-            let tab = if wide { 114. } else { 94. };
+            let tab = if wide { 91. } else { 78. };
             for (i, a) in Arrangement::ALL.into_iter().enumerate() {
                 let x = 12. + i as f32 * (tab + 4.);
                 let r = [x, cy - 20., tab, 40.];
@@ -85,7 +85,7 @@ impl Hud {
                 );
                 if wide {
                     self.paint.centered(
-                        ["1", "2", "3", "4"][i],
+                        ["1", "2", "3", "4", "5"][i],
                         x + tab - 18.,
                         cy - 0.5,
                         12.,
@@ -109,6 +109,7 @@ impl Hud {
                     Arrangement::Balance => "Press Space to drop one tile onto the seesaw.",
                     Arrangement::Cascade => "Press Space to release 72 blocks onto the ramps.",
                     Arrangement::Ballast => "Same mass, different balance. Press Space to compare.",
+                    Arrangement::Drop => "Same drop, different bounce. Press Space to release.",
                 }
             } else if s.last == 0 {
                 "Press Space to play"
@@ -164,6 +165,13 @@ impl Hud {
                 self.paint.disc(p.x, p.y, 6.5, BAR);
                 self.paint.disc(p.x, p.y, 4.4, ACCENT);
             }
+            if s.layout == Arrangement::Drop {
+                self.paint.pill([12., 77., 223., 58.], 6., BAR);
+                self.paint
+                    .text("Two blocks · 2.4 m drop", 24., 95., 14., true, PAPER);
+                self.paint
+                    .text("Earth gravity · air drag off", 24., 119., 13., false, QUIET);
+            }
             if s.layout == Arrangement::Ballast {
                 self.paint.pill([12., 77., 190., 32.], 6., BAR);
                 self.paint.disc(28., 93., 4., ACCENT);
@@ -192,7 +200,7 @@ impl Hud {
                 QUIET,
             );
             for (i, (label, key)) in [
-                ("Choose a layout", "1 / 2 / 3 / 4"),
+                ("Choose a layout", "1 / 2 / 3 / 4 / 5"),
                 ("Play or pause", "Space"),
                 ("Previous / next tick", "Comma / period"),
                 ("Rewind / slow motion", "R / T"),
@@ -219,7 +227,7 @@ mod tests {
     fn drag_maps_across_both_table_layouts() {
         for width in [780., 929., 930., 1280., 3600.] {
             let (start, rail) = timeline(width);
-            assert!(rail >= 250.);
+            assert!(rail >= 225.);
             for (x, expected) in [
                 (start - 1., 0.),
                 (start + rail * 0.25, 0.25),
