@@ -242,7 +242,14 @@ impl App {
             self.ctx.as_mut(),
             &self.game,
             &self.camera,
-            replay.or_else(|| self.reel.live_sample(self.game.stats)),
+            render::DrawTime {
+                sample: replay.or_else(|| self.reel.live_sample(self.game.stats)),
+                sub_tick: if self.paused || self.watch.is_some() {
+                    1.
+                } else {
+                    self.accumulator / DT
+                },
+            },
             size.x / size.y,
             target,
         );
@@ -323,6 +330,7 @@ impl App {
         ));
     }
     fn simulate(&mut self) {
+        self.renderer.remember_blocks(&self.game);
         self.game.advance();
         self.reel.record(&self.game, false);
     }
@@ -479,6 +487,7 @@ impl App {
             Action::Pause => {
                 self.notice = None;
                 self.paused = !self.paused;
+                self.renderer.snap_blocks();
                 self.accumulator = 0.;
             }
             Action::Step => {

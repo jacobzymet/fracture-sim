@@ -3,7 +3,10 @@
 use crate::{camera::Orbit, replay::Sample};
 use glam::{vec3, Mat4, Quat, Vec3};
 use miniquad::*;
-use physics_destruction_sim::{grid::noise, sim::Sandbox};
+use physics_destruction_sim::{
+    grid::noise,
+    sim::{Sandbox, Stats},
+};
 use std::io::{BufWriter, Write};
 
 const SHADOW: u32 = 2048;
@@ -324,7 +327,48 @@ fn interpolated(dst: &mut Vec<Instance>, before: &[Instance], after: &[Instance]
     }
 }
 
+/// Only display data crosses the fixed-step boundary. Never feed blended
+/// transforms back to the engine, to picking, or into a recording.
+#[derive(Default)]
+struct BlockMotion {
+    from: Vec<Instance>,
+    stamp: Option<Stats>,
+}
+
+impl BlockMotion {
+    fn fraction(&self, now: Stats, phase: f32) -> f32 {
+        // A split or a batch moving into the lightweight mesh can change
+        // the order of the pieces. Draw that tick intact instead of
+        // interpolating across unrelated tiles. The next pair is safe again.
+        let same_layout = self.stamp.is_some_and(|s| {
+            s.ticks + 1 == now.ticks
+                && s.splits == now.splits
+                && s.carried == now.carried
+                && s.broken == now.broken
+        });
+        if same_layout && now.moving() && (!self.from.is_empty() || now.carried != 0) {
+            phase.clamp(0., 1.)
+        } else {
+            1.
+        }
+    }
+
+    fn blend(&self, blocks: &mut [Instance], phase: f32) {
+        if phase < 1. && blocks.len() == self.from.len() {
+            for (dst, old) in blocks.iter_mut().zip(&self.from) {
+                *dst = old.blend(*dst, phase);
+            }
+        }
+    }
+}
+
+pub struct DrawTime<'a> {
+    pub sample: Option<Sample<'a>>,
+    pub sub_tick: f32,
+}
+
 pub struct Renderer {
+    motion: BlockMotion,
     ground: Batch,
     static_blocks: Batch,
     chunks: Batch,
@@ -334,7 +378,7 @@ pub struct Renderer {
     scene_pipe: Pipeline,
     cached: Option<(usize, usize)>,
     old_tick: u64,
-    old_mix: f32,
+    old_mix: (f32, f32),
     old_moving: bool,
     old_launches: usize,
     old_bodies: usize,
@@ -386,7 +430,8 @@ impl Renderer {
             scene_pipe,
             cached: None,
             old_tick: 0,
-            old_mix: 0.,
+            motion: BlockMotion::default(),
+            old_mix: (0., 1.),
             old_moving: false,
             old_launches: 0,
             old_bodies: 0,
@@ -395,6 +440,21 @@ impl Renderer {
 
     pub fn invalidate(&mut self) {
         self.cached = None;
+        self.snap_blocks();
+    }
+
+    pub fn snap_blocks(&mut self) {
+        self.motion.stamp = None;
+    }
+
+    pub fn remember_blocks(&mut self, sim: &Sandbox) {
+        self.motion.from.clear();
+        self.motion.stamp = sim.stats.moving().then_some(sim.stats);
+        if self.motion.stamp.is_some() {
+            sim.for_rigid(|block, p, q| {
+                self.motion.from.push(fragment(sim, block, p, q));
+            });
+        }
     }
 
     pub fn current_surface(&self, sim: &Sandbox) -> Option<&[Instance]> {
@@ -413,7 +473,7 @@ impl Renderer {
         }
         self.static_blocks.upload(ctx);
     }
-    fn moving(&mut self, ctx: &mut Context, sim: &Sandbox, sample: Option<Sample<'_>>) {
+    fn moving(&mut self, ctx: &mut Context, sim: &Sandbox, sample: Option<Sample<'_>>, phase: f32) {
         if let Some(view) = sample {
             interpolated(
                 &mut self.chunks.instances,
@@ -430,13 +490,19 @@ impl Renderer {
         } else {
             moving_instances(sim, &mut self.chunks.instances, &mut self.balls.instances);
         }
+        self.motion.blend(&mut self.chunks.instances, phase);
         // Visual spill is append-only. Reconstruct its recorded transform
         // from the clock rather than storing it hundreds of times.
         let stats = sample.map_or(sim.stats, |s| s.frame.stats);
         let partial = sample.map_or(0., |s| {
             (s.next.stats.ticks - s.frame.stats.ticks) as f32 * s.mix
         });
-        sim.for_carried(stats, partial, |b, p, q| {
+        let (block_stats, block_time) = if phase < 1. {
+            (self.motion.stamp.expect("adjacent block poses"), phase)
+        } else {
+            (stats, partial)
+        };
+        sim.for_carried(block_stats, block_time, |b, p, q| {
             self.chunks.instances.push(fragment(sim, b, p, q))
         });
         // Warm tile flecks are a short, deterministic material accent.
@@ -476,12 +542,14 @@ impl Renderer {
         ctx: &mut Context,
         sim: &Sandbox,
         camera: &Orbit,
-        sample: Option<Sample<'_>>,
+        time: DrawTime<'_>,
         aspect: f32,
         target: Option<RenderPass>,
     ) {
+        let sample = time.sample;
         let stats = sample.map_or(sim.stats, |s| s.frame.stats);
-        let mix = sample.map_or(0., |s| s.mix);
+        let phase = self.motion.fraction(stats, time.sub_tick);
+        let mix = (sample.map_or(0., |s| s.mix), phase);
         let key = (stats.total, stats.broken);
         let rebuild = self.cached != Some(key);
         if rebuild {
@@ -507,7 +575,7 @@ impl Renderer {
         let light = Mat4::orthographic_rh_gl(-reach, reach, -reach, reach, 1., reach * 4.)
             * Mat4::look_at_rh(focus + sun * (2. * reach), focus, Vec3::Y);
         if changed {
-            self.moving(ctx, sim, sample);
+            self.moving(ctx, sim, sample, phase);
             ctx.begin_pass(
                 Some(self.shadow_pass),
                 PassAction::clear_color(1., 1., 1., 1.),
@@ -583,4 +651,71 @@ pub fn save(
     writer.finish()?;
     out.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod visual_motion {
+    use super::*;
+
+    fn tile(x: f32, angle: f32) -> Instance {
+        Instance::new(Vec3::X * x, Vec3::ONE, Quat::from_rotation_z(angle), 3., 1.)
+    }
+
+    #[test]
+    fn adjacent_tile_poses_turn_and_translate_continuously() {
+        let motion = BlockMotion {
+            from: vec![tile(0., 0.)],
+            stamp: None,
+        };
+        for i in 0..=16 {
+            let t = i as f32 / 16.;
+            let mut out = [tile(8., 0.4)];
+            motion.blend(&mut out, t);
+            assert!((out[0].placement[0] - 8. * t).abs() < 1e-5);
+            let rotation = Quat::from_array(out[0].rotation);
+            assert!(rotation.is_normalized());
+            assert!(rotation.abs_diff_eq(Quat::from_rotation_z(0.4 * t), 0.001));
+        }
+    }
+
+    #[test]
+    fn discontinuities_never_morph_one_block_into_another() {
+        let first = Stats {
+            active: 1,
+            ..Stats::default()
+        };
+        let motion = BlockMotion {
+            from: vec![tile(0., 0.)],
+            stamp: Some(first),
+        };
+        let second = Stats { ticks: 1, ..first };
+        assert_eq!(motion.fraction(second, 0.5), 0.5);
+        assert_eq!(motion.fraction(second, 2.), 1.);
+        for state in [
+            first,
+            Stats { ticks: 4, ..second },
+            Stats {
+                active: 0,
+                ..second
+            },
+            Stats {
+                splits: 1,
+                ..second
+            },
+            Stats {
+                broken: 1,
+                ..second
+            },
+            Stats {
+                carried: 1,
+                ..second
+            },
+        ] {
+            assert_eq!(motion.fraction(state, 0.5), 1.);
+        }
+        let mut more = [tile(4., 0.), tile(5., 0.)];
+        motion.blend(&mut more, 0.2);
+        assert_eq!(more[0].placement[0], 4.);
+        assert_eq!(more[1].placement[0], 5.);
+    }
 }
