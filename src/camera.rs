@@ -1,5 +1,8 @@
 use glam::{vec2, vec3, Mat4, Vec2, Vec3};
-use physics_destruction_sim::{grid::Scene, sim::Sandbox};
+use physics_destruction_sim::{
+    grid::Scene,
+    sim::{gravity::Arrangement, Sandbox},
+};
 
 const FLIGHT_SPEED: f32 = 48.;
 const BOOST: f32 = 3.25;
@@ -36,9 +39,6 @@ pub struct Orbit {
 
 impl Orbit {
     pub fn frame(game: &Sandbox, extent: Vec2) -> Self {
-        let aspect = extent.x / extent.y;
-        let vertical = crate::ui::vertical_fit(extent.y);
-        let size = game.dimensions();
         let (yaw, pitch) = match game.scene {
             Scene::Atrium => (0.58, 0.31),
             Scene::Span => (0.49, 0.27),
@@ -53,6 +53,19 @@ impl Orbit {
             Scene::Rotunda => (0.39, 0.45),
             Scene::Balance => (0.57, 0.19),
         };
+        Self::fit(game.dimensions(), extent, yaw, pitch)
+    }
+    pub fn table(layout: Arrangement, extent: Vec2) -> Self {
+        let (yaw, pitch) = match layout {
+            Arrangement::Spiral => (0.12, 0.81),
+            Arrangement::Balance => (0.42, 0.26),
+            Arrangement::Cascade => (0.37, 0.27),
+        };
+        Self::fit(layout.dimensions(), extent, yaw, pitch)
+    }
+    fn fit(size: Vec3, extent: Vec2, yaw: f32, pitch: f32) -> Self {
+        let aspect = extent.x / extent.y;
+        let vertical = crate::ui::vertical_fit(extent.y);
         let focus = Vec3::Y * (size.y * 0.46);
         let mut orbit = Self {
             focus,

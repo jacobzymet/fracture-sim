@@ -4,6 +4,7 @@ mod focus;
 mod paint;
 mod render;
 mod replay;
+mod tabletop;
 mod ui;
 
 use camera::Orbit;
@@ -133,6 +134,7 @@ struct App {
     game: Sandbox,
     reel: Reel,
     watch: Option<Playback>,
+    lab: Option<Box<tabletop::Lab>>,
     notice: Option<(&'static str, Instant)>,
     shown_flight: bool,
     return_hidden: bool,
@@ -198,6 +200,7 @@ impl App {
             game,
             reel,
             watch: None,
+            lab: None,
             notice: (!opt.demo && !opt.first_person).then_some((
                 "Click to launch     ·     Drag to orbit     ·     WASD to fly",
                 now + std::time::Duration::from_secs(8),
@@ -232,6 +235,27 @@ impl App {
     }
 
     fn draw_to(&mut self, size: Vec2, target: Option<RenderPass>) {
+        if let Some(lab) = &self.lab {
+            if self.camera.fitted.is_some_and(|v| v != size) {
+                self.camera = Orbit::table(lab.world.arrangement, size);
+            }
+            self.renderer.draw_table(
+                self.ctx.as_mut(),
+                &self.camera,
+                &lab.world,
+                lab.phase(),
+                size.x / size.y,
+                target,
+            );
+            self.hud.draw_lab(
+                self.ctx.as_mut(),
+                size,
+                self.mouse,
+                target,
+                lab.status(self.hidden, self.help),
+            );
+            return;
+        }
         // Refit on DPI changes and window resizes until the user takes
         // camera control. A deliberate close-up must survive resizing.
         if !self.camera.first_person() && self.camera.fitted.is_some_and(|v| v != size) {
@@ -377,6 +401,10 @@ impl App {
         }
     }
     fn scrub(&mut self) {
+        if let Some(lab) = &mut self.lab {
+            lab.seek(ui::table_fraction(extent().x, self.mouse.x));
+            return;
+        }
         if let Some(w) = &mut self.watch {
             w.scrub(ui::scrub_fraction(extent().x, self.mouse.x), &self.reel);
             self.check_replay_view();
@@ -402,6 +430,10 @@ impl App {
     }
 
     fn action(&mut self, action: Action) {
+        if self.lab.is_some() {
+            self.table_action(action);
+            return;
+        }
         if let Some(w) = &mut self.watch {
             match action {
                 Action::Pause => {
@@ -417,6 +449,10 @@ impl App {
                 Action::Reset => {
                     w.position = 0.;
                     self.check_replay_view();
+                    return;
+                }
+                Action::Rate(speed) => {
+                    w.speed = speed;
                     return;
                 }
                 Action::Speed => {
@@ -445,6 +481,8 @@ impl App {
             }
         }
         match action {
+            Action::Lab if self.watch.is_none() => self.open_table(),
+            Action::Lab | Action::Layout(_) => {}
             Action::Replay => self.replay(),
             Action::Scrub | Action::Previous | Action::FirstBreak => {}
             Action::Effect(mode) => {
@@ -496,6 +534,7 @@ impl App {
                 self.accumulator = 0.;
                 self.simulate();
             }
+            Action::Rate(speed) => self.speed = speed,
             Action::Speed => self.speed = (self.speed + 1) % SPEEDS.len(),
             Action::Reset => {
                 self.reel.clear();
@@ -567,7 +606,7 @@ impl App {
             Drag::Slider(_) | Drag::Timeline => CursorIcon::EWResize,
             Drag::Pan | Drag::Orbit => CursorIcon::Move,
             _ => match self.hud.hit(self.mouse) {
-                Action::View if self.watch.is_some() => CursorIcon::Move,
+                Action::View if self.watch.is_some() || self.lab.is_some() => CursorIcon::Move,
                 Action::View => CursorIcon::Crosshair,
                 Action::None => CursorIcon::Default,
                 Action::Change(_) | Action::Scrub => CursorIcon::EWResize,
@@ -626,7 +665,9 @@ impl EventHandler for App {
             self.camera
                 .rotate(vec2(left - right, up - down) * dt * 160.);
         }
-        if let Some(w) = &mut self.watch {
+        if let Some(lab) = &mut self.lab {
+            lab.update(dt);
+        } else if let Some(w) = &mut self.watch {
             w.advance(dt, &self.reel);
         } else if !self.paused {
             let due = self.accumulator + dt * SPEEDS[self.speed];
@@ -697,7 +738,11 @@ impl EventHandler for App {
                     self.cue("Default value restored", 1.45);
                 }
             } else if btn == MouseButton::Left {
-                if action == Action::Reset && self.shift && self.watch.is_none() {
+                if action == Action::Reset
+                    && self.shift
+                    && self.watch.is_none()
+                    && self.lab.is_none()
+                {
                     self.restore();
                 } else {
                     self.action(action);
@@ -713,7 +758,7 @@ impl EventHandler for App {
             self.drag = match btn {
                 MouseButton::Middle => Drag::Pan,
                 MouseButton::Left | MouseButton::Right if self.shift => Drag::Pan,
-                MouseButton::Left if self.watch.is_some() => Drag::Orbit,
+                MouseButton::Left if self.watch.is_some() || self.lab.is_some() => Drag::Orbit,
                 MouseButton::Left => Drag::Pending(self.mouse),
                 MouseButton::Right => Drag::Orbit,
                 _ => Drag::Idle,
@@ -748,7 +793,7 @@ impl EventHandler for App {
         } else {
             y
         };
-        if self.watch.is_some() {
+        if self.watch.is_some() || self.lab.is_some() {
             if !self.camera.first_person() {
                 self.camera.zoom(ticks.clamp(-6., 6.));
             }
@@ -765,6 +810,10 @@ impl EventHandler for App {
     fn key_down_event(&mut self, key: KeyCode, mods: KeyMods, repeat: bool) {
         use KeyCode::*;
         self.shift = mods.shift || matches!(key, LeftShift | RightShift);
+        if self.lab.is_some() {
+            self.table_key(key, mods, repeat);
+            return;
+        }
         if key == Escape {
             if self.captured {
                 self.capture(false);
@@ -786,6 +835,17 @@ impl EventHandler for App {
             return;
         }
         if self.help {
+            return;
+        }
+        if key == G
+            && !repeat
+            && !mods.alt
+            && !mods.logo
+            && !mods.ctrl
+            && self.browsing.is_none()
+            && self.watch.is_none()
+        {
+            self.action(Action::Lab);
             return;
         }
         if key == L && !repeat && !mods.alt && !mods.logo && !mods.ctrl && self.browsing.is_none() {

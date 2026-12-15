@@ -5,7 +5,10 @@ use glam::{vec3, Mat4, Quat, Vec3};
 use miniquad::*;
 use physics_destruction_sim::{
     grid::noise,
-    sim::{Sandbox, Stats},
+    sim::{
+        gravity::{Arrangement, Table},
+        Sandbox, Stats,
+    },
 };
 use std::io::{BufWriter, Write};
 
@@ -367,7 +370,14 @@ pub struct DrawTime<'a> {
     pub sub_tick: f32,
 }
 
+struct View {
+    dim: Vec3,
+    density: f32,
+    changed: bool,
+}
+
 pub struct Renderer {
+    table_key: Option<(Arrangement, usize, f32)>,
     motion: BlockMotion,
     ground: Batch,
     static_blocks: Batch,
@@ -431,6 +441,7 @@ impl Renderer {
             cached: None,
             old_tick: 0,
             motion: BlockMotion::default(),
+            table_key: None,
             old_mix: (0., 1.),
             old_moving: false,
             old_launches: 0,
@@ -440,6 +451,7 @@ impl Renderer {
 
     pub fn invalidate(&mut self) {
         self.cached = None;
+        self.table_key = None;
         self.snap_blocks();
     }
 
@@ -568,14 +580,78 @@ impl Renderer {
         self.old_launches = stats.launches;
         self.old_bodies = stats.bodies;
 
-        let dim = sim.dimensions();
+        if changed {
+            self.moving(ctx, sim, sample, phase);
+        }
+        self.draw_scene(
+            ctx,
+            camera,
+            aspect,
+            target,
+            View {
+                dim: sim.dimensions(),
+                density: sim.detail.cell_size().recip(),
+                changed,
+            },
+        );
+    }
+
+    pub fn draw_table(
+        &mut self,
+        ctx: &mut Context,
+        camera: &Orbit,
+        table: &Table,
+        phase: f32,
+        aspect: f32,
+        target: Option<RenderPass>,
+    ) {
+        let key = (table.arrangement, table.tick(), phase);
+        let changed = self.table_key != Some(key);
+        if changed {
+            self.table_key = Some(key);
+            self.cached = None;
+            self.balls.instances.clear();
+            self.static_blocks.instances.clear();
+            self.chunks.instances.clear();
+            table.visit(phase, |p, s, q, w| {
+                self.chunks
+                    .instances
+                    .push(Instance::new(p, s, q, 7. + w as f32, 1.))
+            });
+            self.chunks.upload(ctx);
+        }
+        self.draw_scene(
+            ctx,
+            camera,
+            aspect,
+            target,
+            View {
+                dim: table.arrangement.dimensions(),
+                density: 1.,
+                changed,
+            },
+        );
+    }
+
+    fn draw_scene(
+        &mut self,
+        ctx: &mut Context,
+        camera: &Orbit,
+        aspect: f32,
+        target: Option<RenderPass>,
+        view: View,
+    ) {
+        let View {
+            dim,
+            density,
+            changed,
+        } = view;
         let reach = dim.length() * 0.74 + 13.;
         let focus = vec3(0., dim.y * 0.37, 0.);
         let sun = vec3(-0.55, 0.88, 0.56).normalize();
         let light = Mat4::orthographic_rh_gl(-reach, reach, -reach, reach, 1., reach * 4.)
             * Mat4::look_at_rh(focus + sun * (2. * reach), focus, Vec3::Y);
         if changed {
-            self.moving(ctx, sim, sample, phase);
             ctx.begin_pass(
                 Some(self.shadow_pass),
                 PassAction::clear_color(1., 1., 1., 1.),
@@ -597,7 +673,7 @@ impl Renderer {
                 dim.x * 0.5,
                 dim.z * 0.5,
                 camera.distance.max(dim.length() * 0.68),
-                sim.detail.cell_size().recip(),
+                density,
             ],
             sun: sun.extend(0.).to_array(),
         };

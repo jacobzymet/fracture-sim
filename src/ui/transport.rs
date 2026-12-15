@@ -21,49 +21,6 @@ fn alpha([r, g, b, a]: Tint, t: f32) -> Tint {
 }
 
 impl Hud {
-    pub(super) fn replay_button(&mut self, s: &Status, p: Vec2, right: f32, left: f32) -> f32 {
-        let wide = right - left >= 106.;
-        let w = if wide { 98. } else { 68. };
-        let x = right - w - 4.;
-        let r = [x, 10., w, 36.];
-        let hovered = self.button(r, Action::Replay, p);
-        let ink = if !s.available {
-            QUIET
-        } else if hovered {
-            PAPER
-        } else {
-            ACCENT
-        };
-        self.paint.centered(
-            "Replay",
-            x + if wide { 35. } else { w * 0.5 },
-            27.,
-            14.,
-            true,
-            ink,
-        );
-        if wide {
-            self.paint.pill([x + 70., 18., 18., 20.], 3., LINE);
-            self.paint.centered("L", x + 79., 27.5, 11., true, PAPER);
-        }
-        x
-    }
-    pub(super) fn return_button(&mut self, s: &Status, p: Vec2) -> f32 {
-        let r = [12., 10., 141., 36.];
-        self.hits.push((Action::Replay, r));
-        self.paint
-            .pill(r, 5., if contains(r, p) { LINE } else { HOVER });
-        for d in [-1., 1.] {
-            self.paint.line([26., 28.], [31., 28. + d * 5.], 1.6, PAPER);
-        }
-        self.paint.line([26., 28.], [38., 28.], 1.6, PAPER);
-        self.paint.text("Back to live", 45., 27., 14., true, PAPER);
-        self.paint.pill([125., 18., 18., 20.], 3., LINE);
-        self.paint.centered("L", 134., 27.5, 11., true, PAPER);
-        self.paint
-            .centered(s.scene.name(), 214., 27., 14., true, QUIET);
-        275.
-    }
     pub(super) fn timeline(&mut self, replay: Transport, extent: Vec2, p: Vec2) {
         let w = extent.x;
         let y = extent.y - FOOT;
@@ -158,7 +115,8 @@ impl Hud {
             Action::FirstBreak => Some("Pause at the first fracture"),
             Action::Step if watching => Some("Period   ·   Next recorded frame"),
             Action::Step => Some("Period   ·   Pause and advance one tick"),
-            Action::Speed => Some("T   ·   Cycle playback speed"),
+            Action::Speed | Action::Rate(_) => Some("T   ·   Cycle playback speed"),
+            Action::Lab => Some("G   ·   Open a separate gravity tabletop"),
             Action::Effect(style) => Some(style.hint()),
             Action::Change(Param::Size) => Some("[ / ]   ·   Size     Right-click to restore"),
             Action::Change(Param::Velocity) => Some("J / K   ·   Speed     Right-click to restore"),
@@ -259,7 +217,7 @@ impl Hud {
             ("Pause and step", "Period"),
             ("Slow time", "T"),
             ("Instant replay", "L"),
-            ("Choose / cycle scenes", "Tab / Page Up or Down"),
+            ("Scenes / gravity tabletop", "Tab / G"),
             ("Burst off / 1 / 2 / 3", "B"),
             ("Rebuild / start over", "R / Shift + R"),
         ];

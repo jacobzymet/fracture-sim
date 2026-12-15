@@ -1,20 +1,24 @@
 use crate::paint::{Paint, Tint};
+mod table;
+mod toolbar;
 mod transport;
 use glam::{vec2, Vec2};
 use miniquad::{Context, RenderPass};
+use physics_destruction_sim::sim::gravity::Arrangement;
 use physics_destruction_sim::{
     grid::Scene,
     sim::{Burst, Detail, Sphere, Stats},
 };
+pub use table::{table_fraction, TableStatus};
 pub use transport::{scrub_fraction, Transport};
 
-const BAR: Tint = [0.093, 0.105, 0.115, 1.];
+const BAR: Tint = [0.083, 0.098, 0.115, 1.];
 const PAPER: Tint = [0.957, 0.960, 0.951, 1.];
 const QUIET: Tint = [0.711, 0.740, 0.757, 1.];
 const LINE: Tint = [0.255, 0.275, 0.285, 1.];
 const HOVER: Tint = [0.178, 0.195, 0.211, 1.];
 const ACCENT: Tint = [0.992, 0.752, 0.330, 1.];
-const TOP: f32 = 56.;
+const TOP: f32 = 64.;
 const FOOT: f32 = 68.;
 
 pub fn vertical_fit(height: f32) -> f32 {
@@ -88,6 +92,9 @@ pub enum Action {
     Reset,
     Step,
     Speed,
+    Rate(usize),
+    Lab,
+    Layout(Arrangement),
     Change(Param),
     Effect(Burst),
     Camera,
@@ -276,194 +283,6 @@ impl Hud {
             g.triangle([edge, y - 4.], [middle, y + 1.7], [edge, y + 6.], shade);
             g.triangle([middle, y + 1.7], [middle, y + 11.6], [edge, y + 6.], shade);
         }
-    }
-
-    fn header(&mut self, s: &Status, w: f32, p: Vec2) {
-        self.hits.push((Action::None, [0., 0., w, TOP]));
-        let compact = w < 1100.;
-        let short = w < 990.;
-        let tiny = w < 868.;
-        let watching = s.replay.is_some();
-        self.paint.rect(0., 0., w, TOP, BAR);
-        let mode_x = if watching {
-            self.return_button(s, p)
-        } else {
-            self.button(
-                [12., 9., if compact { 36. } else { 128. }, 38.],
-                Action::Frame,
-                p,
-            );
-            self.logo(31., 28.);
-            if !compact {
-                self.paint.text("Fracture", 53., 27., 18., true, PAPER);
-            }
-            let mut x = if compact { 56. } else { 152. };
-            self.paint.rect(x, 15., 1., 26., LINE);
-            x += if compact { 6. } else { 17. };
-            self.button(
-                [x, 10., if tiny { 36. } else { 100. }, 36.],
-                Action::Browse,
-                p,
-            );
-            for i in 0..2 {
-                for j in 0..2 {
-                    self.paint
-                        .rect(x + 11. + i as f32 * 8., 21. + j as f32 * 8., 6., 6., QUIET);
-                }
-            }
-            if !tiny {
-                self.paint.text("Scenes", x + 34., 27., 14., true, PAPER);
-                self.paint.line([x + 84., 26.], [x + 88., 30.], 1.6, QUIET);
-                self.paint.line([x + 88., 30.], [x + 92., 26.], 1.6, QUIET);
-            }
-            x += if tiny {
-                40.
-            } else if compact {
-                104.
-            } else {
-                116.
-            };
-            let width = if short {
-                105.
-            } else if compact {
-                122.
-            } else {
-                142.
-            };
-            let gap = if short { 0. } else { 35. };
-            self.button([x + gap, 10., width, 36.], Action::Browse, p);
-            self.paint.centered(
-                s.scene.name(),
-                x + gap + width * 0.5,
-                27.,
-                14.,
-                true,
-                ACCENT,
-            );
-            if !short {
-                for (origin, step) in [(x, -1), (x + width + 35., 1)] {
-                    self.button(
-                        [origin, 10., 35., 36.],
-                        Action::Choose(s.scene.offset(step)),
-                        p,
-                    );
-                    let dx = step as f32 * 2.5;
-                    for v in [-1., 1.] {
-                        self.paint.line(
-                            [origin + 17.5 - dx, 28. + v * 5.],
-                            [origin + 17.5 + dx, 28.],
-                            1.7,
-                            QUIET,
-                        );
-                    }
-                }
-            }
-            x + 2. * gap + width + if short { 2. } else { 10. }
-        };
-        let button_w = if short { 100. } else { 122. };
-        self.button([mode_x, 10., button_w, 36.], Action::Camera, p);
-        let mode = if s.first_person {
-            "First person"
-        } else {
-            "Orbit"
-        };
-        self.paint.centered(
-            mode,
-            mode_x + (button_w - 21.) * 0.5,
-            27.,
-            if short { 12. } else { 14. },
-            true,
-            PAPER,
-        );
-        let chip = mode_x + button_w - 13.;
-        self.paint.pill([chip - 9., 18., 18., 20.], 3., LINE);
-        self.paint.centered("V", chip, 27.5, 11., true, PAPER);
-        let reset_x = w - 398.;
-        let left = mode_x + button_w;
-        let limit = if watching {
-            reset_x
-        } else {
-            self.replay_button(s, p, reset_x, left)
-        };
-        if limit - left > 172. {
-            let hint = if s.captured {
-                "Esc to free mouse"
-            } else if s.first_person {
-                "Click to look around"
-            } else if watching {
-                "Drag to orbit"
-            } else {
-                "WASD to fly"
-            };
-            self.paint.text(hint, left + 13., 27., 13., false, QUIET);
-        }
-        let q = w - 34.;
-        self.button([q - 17., 11., 34., 34.], Action::Help, p);
-        self.paint.disc(q, 28., 10., LINE);
-        self.paint.centered("?", q, 27.5, 14., true, PAPER);
-        let x = w - 158.;
-        let r = [x, 11., 94., 34.];
-        self.hits.push((Action::Pause, r));
-        let fill = if contains(r, p) {
-            [1., 0.82, 0.50, 1.]
-        } else {
-            ACCENT
-        };
-        self.paint.pill(r, 5., fill);
-        if s.paused {
-            self.paint
-                .triangle([x + 12., 22.], [x + 22., 28.], [x + 12., 34.], BAR);
-        } else {
-            self.paint.rect(x + 17., 22., 3., 12., BAR);
-            self.paint.rect(x + 23., 22., 3., 12., BAR);
-        }
-        self.paint.text(
-            if s.replay.is_some_and(|r| r.position >= r.duration) {
-                "Play"
-            } else if s.paused {
-                "Resume"
-            } else {
-                "Pause"
-            },
-            x + if s.paused { 29. } else { 35. },
-            27.,
-            14.,
-            true,
-            BAR,
-        );
-
-        self.button([x - 76., 10., 69., 36.], Action::Step, p);
-        self.paint
-            .triangle([x - 67., 22.], [x - 58., 28.], [x - 67., 34.], PAPER);
-        self.paint.rect(x - 57., 22., 2., 12., PAPER);
-        self.paint.text("Step", x - 49., 27., 14., true, PAPER);
-        self.button([x - 145., 10., 64., 36.], Action::Speed, p);
-        self.paint.centered(
-            ["1×", "0.5×", "0.25×", "0.1×"][s.speed],
-            x - 113.,
-            27.,
-            14.,
-            true,
-            PAPER,
-        );
-        self.paint.rect(x - 149., 15., 1., 26., LINE);
-        self.button([x - 240., 10., 83., 36.], Action::Reset, p);
-        let ox = x - 222.;
-        for k in 0..19 {
-            let point =
-                |i| (vec2(ox, 28.) + Vec2::from_angle(-2.65 + i as f32 * 0.29) * 6.5).to_array();
-            self.paint.line(point(k), point(k + 1), 1.7, PAPER);
-        }
-        self.paint
-            .triangle([ox - 8., 20.], [ox - 8., 27.], [ox - 1., 26.], PAPER);
-        self.paint.text(
-            if watching { "Restart" } else { "Reset" },
-            x - 207.,
-            27.,
-            14.,
-            true,
-            PAPER,
-        );
     }
 
     fn footer(&mut self, s: &Status, extent: Vec2, p: Vec2) {
