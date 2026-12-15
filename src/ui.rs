@@ -2,7 +2,7 @@ use crate::paint::{Paint, Tint};
 mod city;
 mod gallery;
 pub use city::CityStatus;
-pub use gallery::navigate;
+pub use gallery::GalleryChoice;
 mod table;
 mod toolbar;
 mod transport;
@@ -124,7 +124,7 @@ pub struct Status {
     pub speed: usize,
     pub fps: u32,
     pub show_help: bool,
-    pub browsing: Option<Scene>,
+    pub browsing: Option<GalleryChoice>,
     pub hidden: bool,
 }
 
@@ -222,6 +222,14 @@ impl Hud {
             .rev()
             .find_map(|(action, r)| contains(*r, p).then_some(*action))
             .unwrap_or(Action::View)
+    }
+
+    pub fn startup_sphere() -> Sphere {
+        let mut sphere = Sphere::default();
+        for kind in Param::ALL {
+            kind.assign(&mut sphere, kind.range().1);
+        }
+        sphere
     }
 
     pub fn adjust(&self, kind: Param, x: f32, s: &mut Sphere) {
@@ -492,6 +500,14 @@ mod tests {
                     assert_eq!(other.read(sphere), other.read(old));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn startup_controls_use_existing_slider_endpoints() {
+        let values = Hud::startup_sphere();
+        for kind in Param::ALL {
+            assert_eq!(kind.read(values), kind.range().1);
         }
     }
 

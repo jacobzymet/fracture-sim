@@ -1,6 +1,7 @@
 mod camera;
 mod city;
 mod display;
+mod drawable;
 mod focus;
 mod paint;
 mod render;
@@ -18,10 +19,11 @@ use physics_destruction_sim::{
 use render::Renderer;
 use replay::{Playback, Reel};
 use std::time::{Duration, Instant};
-use ui::{Action, Hud, Param, Status, SPEEDS};
+use ui::{Action, GalleryChoice, Hud, Param, Status, SPEEDS};
 
 struct Options {
     scene: Scene,
+    city: bool,
     detail: Detail,
     burst: Burst,
     screenshot: Option<String>,
@@ -32,11 +34,13 @@ struct Options {
     height: i32,
     clean: bool,
     offscreen: bool,
+    window_log: Option<String>,
 }
 
 fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Options>, String> {
     let mut opt = Options {
         scene: Scene::Atrium,
+        city: false,
         detail: Detail::default(),
         burst: Burst::Off,
         screenshot: None,
@@ -47,6 +51,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Options>, Stri
         height: 800,
         clean: false,
         offscreen: false,
+        window_log: None,
     };
     let mut args = args.into_iter();
     while let Some(a) = args.next() {
@@ -79,8 +84,10 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Options>, Stri
             }
             "--demo" => opt.demo = true,
             "--first-person" => opt.first_person = true,
+            "--city" => opt.city = true,
             "--clean" => opt.clean = true,
             "--offscreen" => opt.offscreen = true,
+            "--window-log" => opt.window_log = Some(args.next().ok_or_else(missing)?),
             "--ticks" => {
                 opt.ticks = args
                     .next()
@@ -104,7 +111,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Options>, Stri
             }
             "--help" | "-h" => {
                 let ids = Scene::ALL.map(|s| s.id()).join("|");
-                println!("Physics Destruction Sim\n  --scene {ids}\n  --detail fine|standard (default fine)\n  --window 1280x800\n  --first-person (start in free view)\n  --clean (hide controls)\n  --burst off|1|2|3 (default off)\n  --demo [--ticks N] (start after an example impact)\n  --screenshot PATH.png (draw one frame, save and exit)\n  --offscreen (write a fixed-size framebuffer with --screenshot)\n  --smoke (exercise every preset without a display)");
+                println!("Physics Destruction Sim\n  --scene {ids}\n  --detail fine|standard (default fine)\n  --window 1280x800\n  --window-log PATH (save local drawable diagnostics)\n  --city (open the scenery-only city view)\n  --first-person (start in free view)\n  --clean (hide controls)\n  --burst off|1|2|3 (default off)\n  --demo [--ticks N] (start after an example impact)\n  --screenshot PATH.png (draw one frame, save and exit)\n  --offscreen (write a fixed-size framebuffer with --screenshot)\n  --smoke (exercise every preset without a display)");
                 return Ok(None);
             }
             _ if a.starts_with("-psn_") => {} // Some macOS launch services provide a process serial.
@@ -146,6 +153,8 @@ struct App {
     previous: Instant,
     minimized: bool,
     suspended: bool,
+    drawable: drawable::DrawableGate,
+    log: Option<std::fs::File>,
     fps_start: Instant,
     frames: u32,
     fps: u32,
@@ -153,7 +162,7 @@ struct App {
     speed: usize,
     paused: bool,
     help: bool,
-    browsing: Option<Scene>,
+    browsing: Option<GalleryChoice>,
     selection: Detail,
     hidden: bool,
     sphere: Sphere,
@@ -179,6 +188,26 @@ fn extent() -> Vec2 {
 }
 impl App {
     fn new(opt: Options, mut ctx: Box<Context>, viewport: Vec2) -> Self {
+        let mut log =
+            opt.window_log
+                .as_deref()
+                .and_then(|path| match std::fs::File::create(path) {
+                    Ok(file) => Some(file),
+                    Err(err) => {
+                        eprintln!("Could not open window log: {err}");
+                        None
+                    }
+                });
+        if let Some(file) = log.as_mut() {
+            use std::io::Write;
+            let build = option_env!("FRACTURE_BUILD").unwrap_or("source");
+            let _ = writeln!(
+                file,
+                "Fracture {} ({build}) · {}",
+                env!("CARGO_PKG_VERSION"),
+                ctx.info().gl_version_string
+            );
+        }
         let renderer = Renderer::new(ctx.as_mut());
         let hud = Hud::new(ctx.as_mut());
         let mut game = Sandbox::with_detail(opt.scene, opt.detail);
@@ -197,6 +226,10 @@ impl App {
             game.validate();
         }
         let now = Instant::now();
+        let city_return = opt.city.then_some((camera, opt.clean));
+        if opt.city {
+            camera = Orbit::city(viewport);
+        }
         Self {
             ctx,
             renderer,
@@ -206,7 +239,7 @@ impl App {
             reel,
             watch: None,
             lab: None,
-            city_return: None,
+            city_return,
             precision: false,
             notice: (!opt.demo && !opt.first_person).then_some((
                 "Click to launch     ·     Drag to orbit     ·     WASD to fly",
@@ -221,6 +254,8 @@ impl App {
             previous: now,
             minimized: false,
             suspended: false,
+            drawable: drawable::DrawableGate::default(),
+            log,
             fps_start: now,
             frames: 0,
             fps: 0,
@@ -231,7 +266,7 @@ impl App {
             browsing: None,
             selection: opt.detail,
             hidden: opt.clean,
-            sphere: Sphere::default(),
+            sphere: Hud::startup_sphere(),
             burst: opt.burst,
             captured: false,
             movement: [false; 6],
@@ -598,7 +633,10 @@ impl App {
         }
         match action {
             Action::Lab if self.watch.is_none() => self.open_table(),
-            Action::City if self.watch.is_none() => self.toggle_city(),
+            Action::City if self.watch.is_none() => {
+                self.browsing = None;
+                self.toggle_city();
+            }
             Action::City => {}
             Action::Lab | Action::Layout(_) => {}
             Action::Tray => {
@@ -620,7 +658,7 @@ impl App {
                 self.browsing = if self.browsing.is_some() {
                     None
                 } else {
-                    Some(self.game.scene)
+                    Some(GalleryChoice::Sandbox(self.game.scene))
                 };
                 self.drag = Drag::Idle;
                 self.arrow = [false; 4];
@@ -768,9 +806,21 @@ impl EventHandler for App {
     fn update(&mut self) {
         let now = Instant::now();
         let (w, h) = window::screen_size();
-        let suspended = self.screenshot.is_none()
-            && (self.minimized || focus::minimized() || !(w > 0. && h > 0.));
+        let dims = if self.minimized || focus::minimized() {
+            None
+        } else {
+            drawable::dimensions(w, h)
+        };
+        let suspended = self.screenshot.is_none() && !self.drawable.ready(dims);
         if suspended != self.suspended {
+            if let Some(file) = self.log.as_mut() {
+                use std::io::Write;
+                let _ = writeln!(
+                    file,
+                    "suspended={suspended} minimized={} framebuffer={w}x{h} drawable={dims:?}",
+                    self.minimized
+                );
+            }
             self.suspended = suspended;
             self.clear_window_input();
             self.previous = now;
@@ -873,8 +923,13 @@ impl EventHandler for App {
         let before = self.mouse;
         self.mouse = vec2(x, y) / scale();
         if self.browsing.is_some() && self.mouse != before {
-            if let Action::Choose(scene) = self.hud.hit(self.mouse) {
-                self.browsing = Some(scene);
+            let focus = match self.hud.hit(self.mouse) {
+                Action::Choose(scene) => Some(GalleryChoice::Sandbox(scene)),
+                Action::City => Some(GalleryChoice::City),
+                _ => None,
+            };
+            if let Some(focus) = focus {
+                self.browsing = Some(focus);
             }
         }
         self.handle_drag(self.mouse - before);
@@ -1016,14 +1071,7 @@ impl EventHandler for App {
         if self.help {
             return;
         }
-        if key == Y
-            && !repeat
-            && !mods.alt
-            && !mods.logo
-            && !mods.ctrl
-            && self.watch.is_none()
-            && (self.browsing.is_none() || self.browsing == Some(Scene::Skyline))
-        {
+        if key == Y && !repeat && !mods.alt && !mods.logo && !mods.ctrl && self.watch.is_none() {
             self.browsing = None;
             self.action(Action::City);
             return;
@@ -1086,11 +1134,12 @@ impl EventHandler for App {
                     Detail::Fine => Detail::Standard,
                     Detail::Standard => Detail::Fine,
                 })),
-                Left => self.browsing = Some(ui::navigate(focus, -1, 0)),
-                Right => self.browsing = Some(ui::navigate(focus, 1, 0)),
-                Up => self.browsing = Some(ui::navigate(focus, 0, -1)),
-                Down => self.browsing = Some(ui::navigate(focus, 0, 1)),
-                Enter | KpEnter if !repeat => self.action(Action::Choose(focus)),
+                Left => self.browsing = Some(focus.step(-1, 0)),
+                Right => self.browsing = Some(focus.step(1, 0)),
+                Up => self.browsing = Some(focus.step(0, -1)),
+                Down => self.browsing = Some(focus.step(0, 1)),
+                Home => self.browsing = Some(GalleryChoice::City),
+                Enter | KpEnter if !repeat => self.action(focus.action()),
                 _ => {}
             }
             return;
@@ -1166,12 +1215,18 @@ impl EventHandler for App {
         self.capture(false);
     }
     fn window_minimized_event(&mut self) {
+        // The Win32 callback can be inside WM_SIZE. Defer input/window API
+        // calls to update() after that dispatch has returned.
         self.minimized = true;
-        self.clear_window_input();
+        self.drawable.reset();
     }
     fn window_restored_event(&mut self) {
         self.minimized = false;
+        self.drawable.reset();
         self.previous = Instant::now();
+    }
+    fn resize_event(&mut self, _width: f32, _height: f32) {
+        self.drawable.reset();
     }
 }
 

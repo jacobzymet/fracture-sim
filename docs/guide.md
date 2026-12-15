@@ -67,7 +67,7 @@ The tabletop solves contacts twice per 90 Hz tick, or four times in the calibrat
 
 ## City Skyline
 
-From **Skyline**, click **Explore city**. You can also press `Y` from the sandbox. The two riverbanks have 180 fictional buildings, including narrow spires, broad terraced towers and low-rise blocks. The skyline is rendered scenery only, with no collision geometry or changes to the original Skyline simulation.
+Press `Tab` and pick the **City Skyline** preview at the top. The separate **Skyline sandbox** tile still opens the original block scene. `Y` opens the viewer directly. The fictional riverbanks have narrow spires, broad super-tall landmarks and low-rise blocks. The skyline is rendered scenery only, with no collision geometry or changes to the original Skyline simulation.
 
 Hold **Shift** to cross town faster and **Ctrl** for precise movement while flying. `F` returns to the original overview, `V` switches between orbit and fly, and `Y` returns to the sandbox. The previous scene and camera stay in memory.
 
