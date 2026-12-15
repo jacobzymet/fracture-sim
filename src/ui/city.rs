@@ -32,7 +32,8 @@ impl Hud {
             self.hits.push((Action::None, [0., 0., w, TOP]));
             self.paint.rect(0., 0., w, TOP, BAR);
             self.back("Sandbox", Action::City, mouse);
-            self.paint.text("City Skyline", 173., 25., 18., true, PAPER);
+            self.paint
+                .text("Skyline fly-through", 173., 25., 18., true, PAPER);
             let desc = format!("{} buildings  ·  Scenery only", s.count);
             self.paint.text(&desc, 173., 45., 12., false, QUIET);
             self.help_button(w, mouse);

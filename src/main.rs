@@ -658,7 +658,11 @@ impl App {
                 self.browsing = if self.browsing.is_some() {
                     None
                 } else {
-                    Some(GalleryChoice::Sandbox(self.game.scene))
+                    Some(if self.game.scene == Scene::Skyline {
+                        GalleryChoice::City
+                    } else {
+                        GalleryChoice::Tile(self.game.scene)
+                    })
                 };
                 self.drag = Drag::Idle;
                 self.arrow = [false; 4];
@@ -924,8 +928,9 @@ impl EventHandler for App {
         self.mouse = vec2(x, y) / scale();
         if self.browsing.is_some() && self.mouse != before {
             let focus = match self.hud.hit(self.mouse) {
-                Action::Choose(scene) => Some(GalleryChoice::Sandbox(scene)),
-                Action::City => Some(GalleryChoice::City),
+                Action::Choose(Scene::Skyline) => Some(GalleryChoice::City),
+                Action::Choose(scene) => Some(GalleryChoice::Tile(scene)),
+                Action::City => Some(GalleryChoice::Tile(Scene::Skyline)),
                 _ => None,
             };
             if let Some(focus) = focus {

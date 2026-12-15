@@ -50,7 +50,7 @@ impl Scene {
             Self::Tower => ("North tower", "tower"),
             Self::Spire => ("The spire", "spire"),
             Self::Skybridges => ("Skybridges", "skybridges"),
-            Self::Skyline => ("Skyline", "skyline"),
+            Self::Skyline => ("City Skyline", "skyline"),
             Self::Aqueduct => ("Aqueduct", "aqueduct"),
             Self::Hangar => ("Vaulted hall", "hall"),
             Self::Rotunda => ("Rotunda", "rotunda"),
@@ -288,28 +288,116 @@ fn skybridges() -> Grid {
 }
 
 fn skyline() -> Grid {
-    // Stagger the heights along both axes so an orbit reveals different
-    // arrangements. Every lot is disjoint; the camera can enter the streets.
-    let mut g = Grid::new(ivec3(198, 273, 198), 12);
-    use Facade::*;
-    for (cx, cz, bays, levels, face) in [
-        (29, 29, [5, 5], 25, Setbacks),
-        (99, 29, [6, 4], 23, Bands),
-        (169, 29, [5, 5], 27, Fins),
-        (29, 99, [4, 6], 18, Curtain),
-        (99, 99, [6, 6], 32, Setbacks),
-        (169, 99, [5, 5], 20, Bands),
-        (29, 169, [5, 4], 12, Open),
-        (99, 169, [4, 5], 15, Fins),
-        (169, 169, [5, 4], 9, Curtain),
-    ] {
-        let w = 9 * bays[0] + 4;
-        let d = 9 * bays[1] + 4;
-        let mut lot = Grid::new(ivec3(w, levels * 8 + 17, d), g.span);
-        tower(&mut lot, [w / 2, d / 2], bays, levels, face);
-        g.add_lot(ivec3(cx - w / 2, 0, cz - d / 2), lot);
+    // An abstract toy-block district, not a model of buildings. Every
+    // pile is solid geometry with a different stepped silhouette.
+    let mut g = Grid::new(ivec3(216, 369, 190), 12);
+    // Each rectangle below is one visually distinct stack. Values are
+    // block counts, never measurements or architectural parameters.
+    // Each row groups independent stacks in a small rendering lot.
+    let lots: [&[[i32; 7]]; 9] = [
+        &[[3, 5, 37, 30, 301, 5, 0], [48, 32, 11, 12, 357, 1, 1]],
+        &[[4, 7, 38, 29, 336, 1, 2], [51, 38, 12, 16, 280, 5, 0]],
+        &[[4, 9, 17, 17, 346, 5, 1], [36, 25, 24, 27, 237, 2, 2]],
+        &[[4, 4, 40, 31, 290, 2, 1], [49, 34, 10, 14, 342, 5, 2]],
+        &[[2, 8, 44, 35, 325, 5, 2], [52, 34, 11, 11, 365, 1, 0]],
+        &[[4, 10, 36, 27, 310, 1, 0], [48, 36, 12, 12, 324, 5, 1]],
+        &[[3, 3, 18, 19, 259, 5, 0], [34, 28, 24, 24, 126, 2, 2]],
+        &[[3, 31, 32, 25, 205, 2, 2], [45, 4, 12, 13, 294, 5, 1]],
+        &[[4, 7, 37, 29, 273, 5, 1], [49, 35, 12, 12, 338, 1, 2]],
+    ];
+    for (i, stacks) in lots.into_iter().enumerate() {
+        let width = stacks.iter().map(|v| v[0] + v[2]).max().unwrap();
+        let depth = stacks.iter().map(|v| v[1] + v[3]).max().unwrap();
+        let height = stacks.iter().map(|v| v[4]).max().unwrap();
+        let mut lot = Grid::new(ivec3(width, height, depth), g.span);
+        for &[x, z, w, d, h, tone, form] in stacks {
+            let inset = if w > 24 { 4 } else { 1 };
+            let cap = if form == 0 { h / 7 } else { h / 10 };
+            let shoulder = if form == 2 { h / 5 } else { h / 8 };
+            let base = h - cap - shoulder;
+            let trim = if tone == 5 { 2 } else { 5 };
+            lot.fill([x, 0, z], [w, base, d], tone as u8);
+            lot.fill(
+                [x + inset, base, z + inset],
+                [w - 2 * inset, shoulder, d - 2 * inset],
+                tone as u8,
+            );
+            let offset = if form == 1 { 0 } else { inset };
+            lot.fill(
+                [x + 2 * inset + offset, base + shoulder, z + 2 * inset],
+                [w - 4 * inset - offset, cap, d - 4 * inset],
+                trim,
+            );
+        }
+        g.add_lot(ivec3(i as i32 % 3 * 72, 0, i as i32 / 3 * 64), lot);
     }
     g
+}
+
+#[cfg(test)]
+mod block_city_tests {
+    use super::*;
+    #[test]
+    fn block_city_geometry_has_tall_wide_and_skinny_shapes_with_a_bounded_footprint() {
+        let grid = Scene::Skyline.build();
+        assert_eq!(grid.group_count(), 9);
+        assert!(grid.cells().len() < 16 * 1024 * 1024);
+        assert!(
+            grid.lots
+                .iter()
+                .map(|l| l.grid.cells().len())
+                .sum::<usize>()
+                < 12 * 1024 * 1024
+        );
+        let mut occupied = 0;
+        let mut wide = 0;
+        let mut needles = 0;
+        let mut short = 0;
+        for (i, lot) in grid.lots.iter().enumerate() {
+            assert_eq!(lot.base, ivec3(i as i32 % 3 * 72, 0, i as i32 / 3 * 64));
+            let floor = &lot.grid.cells()[..(lot.grid.dim.x * lot.grid.dim.z) as usize];
+            for z in 0..lot.grid.dim.z {
+                for x in 0..lot.grid.dim.x {
+                    let cell = |x, z| lot.grid.get(ivec3(x, 0, z));
+                    if cell(x, z) == 0 || cell(x - 1, z) != 0 || cell(x, z - 1) != 0 {
+                        continue;
+                    }
+                    let w = (x..lot.grid.dim.x).take_while(|&j| cell(j, z) != 0).count();
+                    let d = (z..lot.grid.dim.z).take_while(|&j| cell(x, j) != 0).count();
+                    let height = (0..lot.grid.dim.y)
+                        .rev()
+                        .find(|&y| {
+                            (x..x + w as i32).any(|i| {
+                                (z..z + d as i32).any(|j| lot.grid.get(ivec3(i, y, j)) != 0)
+                            })
+                        })
+                        .unwrap()
+                        + 1;
+                    if w >= 32 && height >= 260 {
+                        wide += 1;
+                    }
+                    if w <= 18 && height >= 270 {
+                        needles += 1;
+                    }
+                    if height < 160 {
+                        short += 1;
+                    }
+                }
+            }
+            occupied += floor.iter().filter(|&&b| b != 0).count();
+        }
+        let total = grid.count();
+        let boxes = grid.render_boxes();
+        let volume = boxes.iter().map(|b| b.count()).sum::<usize>();
+        assert_eq!(volume, total);
+        assert!(total > 1_000_000 && total < 3_000_000);
+        assert!(occupied > 4_000);
+        assert!(
+            wide >= 6 && needles >= 8 && short <= 2,
+            "{wide} wide {needles} skinny {short} short"
+        );
+        eprintln!("{wide} wide, {needles} skinny, {short} short, {total} standard blocks, {} render boxes",boxes.len());
+    }
 }
 
 fn aqueduct() -> Grid {
