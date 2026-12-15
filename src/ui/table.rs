@@ -96,6 +96,12 @@ impl Hud {
             let (start, rail) = timeline(w);
             let hint = if s.ended {
                 "End of run"
+            } else if s.last == 0 && rail >= 470. {
+                match s.layout {
+                    Arrangement::Spiral => "Press Space to let the first domino tip.",
+                    Arrangement::Balance => "Press Space to drop one tile onto the seesaw.",
+                    Arrangement::Cascade => "Press Space to release 72 blocks onto the ramps.",
+                }
             } else if s.last == 0 {
                 "Press Space to play"
             } else if s.tick < s.last {

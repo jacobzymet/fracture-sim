@@ -1,5 +1,5 @@
 //! A self-contained tabletop. All tiles are independent dynamic bodies.
-//! Only the floor and the two chutes are fixed. Once the arrangement is
+//! Only the floor and the two chute assemblies are fixed. Once the arrangement is
 //! released, support, transfer of motion and rest come from contacts alone.
 use super::{game_vec, na_vec, workers, DT};
 use glam::{vec3, Quat, Vec3};
@@ -183,11 +183,26 @@ impl Table {
     }
 
     fn cascade(&mut self) {
+        // The ramp stands are visible from below and part of the play
+        // surface. Loose cubes can roll under a chute, not through a stand.
+        let slope = 0.59_f32;
         for side in [-1., 1.] {
+            for x in [4.2, 10.] {
+                let height = 5.3 + (x - 7.) * slope.tan() - 0.325 / slope.cos();
+                for z in [-4., 4.] {
+                    self.tile(
+                        vec3(side * x, height * 0.5, z),
+                        vec3(0.53, height, 0.53),
+                        Quat::IDENTITY,
+                        1,
+                        false,
+                    );
+                }
+            }
             self.tile(
                 vec3(7. * side, 5.3, 0.),
                 vec3(11., 0.65, 10.),
-                Quat::from_rotation_z(side * 0.59),
+                Quat::from_rotation_z(side * slope),
                 1,
                 false,
             );

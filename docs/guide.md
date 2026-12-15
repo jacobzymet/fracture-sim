@@ -4,7 +4,7 @@ A native 3D block sandbox for Windows and macOS. Fly between towers or orbit the
 
 ## Run
 
-Download the ZIP for your computer from [Desktop builds](https://github.com/jacobzymet/physics-destruction-sim/actions/workflows/desktop.yml), **extract it**, then open the Windows executable or the macOS app. Choose **macOS ARM64** for an M-series Mac. These are development builds; [packaging notes](packaging.md) cover signing, verification, and local packaging.
+Download the ZIP for your computer from [Desktop builds](https://github.com/jacobzymet/fracture-sim/actions/workflows/desktop.yml), **extract it**, then open the Windows executable or the macOS app. Choose **macOS ARM64** for an M-series Mac. These are development builds; [packaging notes](packaging.md) cover signing, verification, and local packaging.
 
 To run from source with [stable Rust](https://www.rust-lang.org/tools/install) and the platform's native build tools:
 
@@ -54,6 +54,14 @@ Movement keys enter first person automatically. Look up and hold `W` to climb, o
 **Burst** changes what happens on the next launch. Off keeps the solid sphere. Levels 1–3 make it pop on contact, leaving a brief spray of amber flecks. Higher levels change more nearby tiles on contact with a block. These are stylized game effects, not an explosion model. The selection never changes spheres already in flight. In the scene picker, the same B key switches block detail instead.
 
 Speed and Weight are independent game multipliers for the **next** sphere. Click, drag or scroll on any slider. `T` changes the flow of time, not the speed of a new launch. You can move the camera while paused. A launch while paused waits for the next step or resume. Opening either the controls guide or scene picker temporarily stops the simulation. Switching scenes starts a fresh sandbox, keeping your sphere settings, time scale and pause setting.
+
+## Gravity tabletop
+
+Press `G` for a separate tabletop. Press `Space` to play. Try the domino spiral (`1`), a seesaw with two balanced stacks and one loose tile (`2`), or a cascade of 72 blocks (`3`). Only the floor, ramps and their stands are fixed. The tiles move through gravity and contact, not scripted animation.
+
+Drag to orbit, Shift-drag to pan, and press `F` to fit. Slow down with `T`, scrub the bottom track to pause, or press `,` and `.` to step through individual frames. `R` rewinds the run without discarding the recording. Choosing a layout starts a fresh run. Your sandbox waits unchanged until you return with `G` or **Sandbox**.
+
+The tabletop solves contacts twice per 90 Hz tick. It stores each tick's transforms until the pieces settle or the recording reaches 24 seconds. Replaying restores those transforms rather than repeating the calculation. Between ticks, the renderer smooths tile positions and rotations. In the main sandbox it also smooths compatible block poses, but snaps to the new state when the arrangement changes. Drawn poses never change simulation results.
 
 ## Instant replay
 

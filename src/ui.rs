@@ -181,7 +181,7 @@ impl Console {
 // The same rectangle drives painting, hover, input and the position of
 // transient instructions. Cap the span on ultrawide monitors.
 fn panel(extent: Vec2, folded: bool) -> Rect {
-    let inset = if extent.y >= 560. && extent.x >= 820. {
+    let inset = if extent.y >= 670. && extent.x >= 820. {
         12.
     } else {
         0.
