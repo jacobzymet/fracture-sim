@@ -44,7 +44,7 @@ impl Band {
 }
 
 impl Hud {
-    fn keycap(&mut self, label: &str, cx: f32, cy: f32) {
+    pub(super) fn keycap(&mut self, label: &str, cx: f32, cy: f32) {
         self.paint.pill([cx - 10., cy - 10., 20., 20.], 4., LINE);
         self.paint.centered(label, cx, cy - 0.5, 12., true, PAPER);
     }

@@ -45,6 +45,7 @@ Click the scene name or press `Tab`. Each preview is a real view of that scene. 
 | Change block detail | In Scenes, click Standard / Fine or press `B`, then choose a scene or press `Enter` |
 | Previous / next scene | Header arrows or `Page Up` / `Page Down` |
 | Jump to the first ten scenes | `1`–`9`, then `0` for Vaulted hall |
+| Collapse / restore bottom controls | `C` or the chevron on the right |
 | Hide / restore interface | `H` |
 | Open controls | `?` or `F1` · `Esc` to close |
 

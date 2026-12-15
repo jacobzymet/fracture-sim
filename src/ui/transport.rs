@@ -91,7 +91,14 @@ impl Hud {
     pub(super) fn guidance(&mut self, s: &Status, extent: Vec2, p: Vec2) {
         let hit = self.hit(p);
         let watching = s.replay.is_some();
+        let top = if watching {
+            extent.y - FOOT
+        } else {
+            panel(extent, self.folded)[1]
+        };
         let text = match hit {
+            Action::Tray if self.folded => Some("C   ·   Expand the controls"),
+            Action::Tray => Some("C   ·   Collapse the controls"),
             Action::Camera if s.first_person => Some("V   ·   Return to orbit"),
             Action::Camera => Some("V   ·   Switch to first person"),
             Action::Browse => Some("Tab   ·   Browse all 12 scenes"),
@@ -129,12 +136,8 @@ impl Hud {
             }
             let age = self.hovered.unwrap().1.elapsed().as_secs_f32();
             if age > 0.48 {
-                let low = p.y > extent.y - FOOT;
-                let cy = if low {
-                    extent.y - FOOT - 26.
-                } else {
-                    TOP + 26.
-                };
+                let low = p.y >= top;
+                let cy = if low { top - 26. } else { TOP + 26. };
                 self.label(text, p.x, cy, extent.x, ((age - 0.48) * 9.).min(1.));
                 return;
             }
@@ -142,12 +145,12 @@ impl Hud {
             self.hovered = None;
         }
         if let Some((message, t)) = s.notice {
-            self.label(message, extent.x * 0.5, extent.y - FOOT - 31., extent.x, t);
+            self.label(message, extent.x * 0.5, top - 28., extent.x, t);
         } else if s.first_person && !s.captured {
             self.label(
                 "Click to resume looking around     ·     V for orbit",
                 extent.x * 0.5,
-                extent.y - FOOT - 31.,
+                top - 28.,
                 extent.x,
                 1.,
             );
@@ -163,6 +166,22 @@ impl Hud {
             .pill([x, cy - 17., w, 34.], 5., alpha(BAR, 0.93 * t));
         self.paint
             .centered(text, x + w * 0.5, cy - 0.5, 13., true, alpha(PAPER, t));
+    }
+
+    pub(super) fn shortcut(
+        &mut self,
+        name: &str,
+        key: &str,
+        left: f32,
+        right: f32,
+        cy: f32,
+        size: f32,
+    ) {
+        self.paint.text(name, left, cy, size, false, QUIET);
+        let w = (self.paint.width(key, size - 1., true) + 16.).max(26.);
+        self.paint.pill([right - w, cy - 11., w, 22.], 4., HOVER);
+        self.paint
+            .centered(key, right - w * 0.5, cy, size - 1., true, PAPER);
     }
 
     pub(super) fn help(&mut self, extent: Vec2, mouse: Vec2, watching: bool) {
@@ -206,7 +225,11 @@ impl Hud {
             ("Free the mouse", "Esc or right-click"),
             ("Resume mouse look", "Click in view"),
             ("Frame the scene", "F"),
-            ("Hide the interface", "H"),
+            if watching {
+                ("Hide the interface", "H")
+            } else {
+                ("Collapse tray / hide interface", "C / H")
+            },
             ("Show / close controls", "? or F1"),
         ];
         let live = [
@@ -248,15 +271,9 @@ impl Hud {
             let step = (h - 137.) / 9.;
             for (row, (name, key)) in rows.into_iter().enumerate() {
                 let cy = y + 110. + row as f32 * step;
-                self.paint.text(name, left, cy, size, false, QUIET);
-                self.paint.text(
-                    key,
-                    right - self.paint.width(key, size, true),
-                    cy,
-                    size,
-                    true,
-                    PAPER,
-                );
+                if !key.is_empty() {
+                    self.shortcut(name, key, left, right, cy, size);
+                }
             }
         }
         if watching {

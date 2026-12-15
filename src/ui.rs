@@ -97,6 +97,7 @@ pub enum Action {
     Rate(usize),
     Lab,
     Layout(Arrangement),
+    Tray,
     Change(Param),
     Effect(Burst),
     Camera,
@@ -177,7 +178,24 @@ impl Console {
     }
 }
 
+// The same rectangle drives painting, hover, input and the position of
+// transient instructions. Cap the span on ultrawide monitors.
+fn panel(extent: Vec2, folded: bool) -> Rect {
+    let inset = if extent.y >= 560. && extent.x >= 820. {
+        12.
+    } else {
+        0.
+    };
+    let (w, h, margin) = if folded {
+        (418., 42., 12.)
+    } else {
+        ((extent.x - inset * 2.).min(1240.), FOOT, inset)
+    };
+    [((extent.x - w) * 0.5).floor(), extent.y - h - margin, w, h]
+}
+
 pub struct Hud {
+    pub folded: bool,
     paint: Paint,
     hits: Vec<(Action, Rect)>,
     track: [Rect; 3],
@@ -187,6 +205,7 @@ pub struct Hud {
 impl Hud {
     pub fn new(ctx: &mut Context) -> Self {
         Self {
+            folded: false,
             paint: Paint::new(ctx),
             hits: Vec::new(),
             track: [[0.; 4]; 3],
@@ -237,12 +256,51 @@ impl Hud {
     }
 
     fn footer(&mut self, s: &Status, extent: Vec2, p: Vec2) {
-        let (w, y) = (extent.x, extent.y - FOOT);
-        self.hits.push((Action::None, [0., y, w, FOOT]));
-        self.paint.rect(0., y, w, FOOT, BAR);
-        let c = y + 34.;
+        let frame = panel(extent, self.folded);
+        let [left, y, width, h] = frame;
+        let c = y + h * 0.5;
         let st = s.stats;
-        let console = Console::new(w);
+        let toggle = if self.folded {
+            frame
+        } else {
+            [left + width - 43., c - 18., 36., 36.]
+        };
+        let hovered = contains(toggle, p);
+        self.hits.push((Action::None, frame));
+        self.hits.push((Action::Tray, toggle));
+        self.paint.pill(
+            frame,
+            if left > 0. { 10. } else { 0. },
+            if self.folded && hovered { HOVER } else { BAR },
+        );
+        if !self.folded && hovered {
+            self.paint.pill(toggle, 6., HOVER);
+        }
+        let direction = if self.folded { -1. } else { 1. };
+        let arrow = left + width - 25.;
+        for dx in [-5., 5.] {
+            self.paint.line(
+                [arrow + dx, c - 2. * direction],
+                [arrow, c + 2. * direction],
+                1.8,
+                if hovered { ACCENT } else { PAPER },
+            );
+        }
+        if self.folded {
+            self.paint.text("Controls", left + 16., c, 14., true, PAPER);
+            self.keycap("C", left + 94., c);
+            self.paint.rect(left + 120., c - 10., 1., 20., LINE);
+            let summary = format!(
+                "{} blocks   ·   {} awake",
+                thousands(st.total),
+                thousands(st.active)
+            );
+            self.paint.text(&summary, left + 137., c, 13., true, QUIET);
+            return;
+        }
+        let w = width - 44.;
+        let mut console = Console::new(w);
+        console.stats += left;
         let layout = if w < 1100. {
             [92., 89., 103., 81., 56.]
         } else {
@@ -252,7 +310,7 @@ impl Hud {
         let gap = console.gap;
         let rail = console.rail;
         for (i, kind) in Param::ALL.into_iter().enumerate() {
-            let start = 20. + i as f32 * (rail + gap);
+            let start = left + 20. + i as f32 * (rail + gap);
             let center = y + 46.;
             let (lo, hi) = kind.range();
             let raw = kind.read(s.sphere);
@@ -285,7 +343,6 @@ impl Hud {
                 PAPER,
             );
         }
-        let end = 20. + 3. * rail + 2. * gap;
         let picker = x - 152.;
         self.paint.text("Burst", picker, y + 19., 13., true, PAPER);
         self.paint
@@ -320,17 +377,6 @@ impl Hud {
                 },
             );
         }
-        if picker - end > 230. && s.notice.is_none() {
-            let hint = if s.captured {
-                "W / S follow view   ·   Q / E lift"
-            } else if s.first_person {
-                "Click in view to resume"
-            } else {
-                "Click to launch   ·   Drag to orbit"
-            };
-            self.paint
-                .centered(hint, (end + picker) * 0.5, c - 1., 12., false, QUIET);
-        }
         self.paint.rect(x - 17., c - 13., 1., 26., LINE);
         let numbers = [
             ("Blocks", thousands(st.total)),
@@ -352,7 +398,7 @@ impl Hud {
                 let (left, right, cy) = if i < 3 {
                     (x, x + 151., y + 15. + i as f32 * 19.)
                 } else {
-                    (x + 166., w - 13., y + 23. + (i - 3) as f32 * 21.)
+                    (x + 166., left + w - 13., y + 23. + (i - 3) as f32 * 21.)
                 };
                 self.paint.text(label, left, cy, 12., false, QUIET);
                 self.paint.text(
@@ -439,6 +485,22 @@ mod tests {
                 if param != other {
                     assert_eq!(other.read(sphere), other.read(old));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn panel_stays_in_view_and_collapses_even_on_small_displays() {
+        for w in 780..=4096 {
+            for h in [440., 560., 800., 2160.] {
+                let size = vec2(w as f32, h);
+                let [x, y, width, height] = panel(size, false);
+                assert!(x >= 0. && x + width <= size.x);
+                assert!(y >= TOP && y + height <= size.y);
+                assert!(width <= 1240.);
+                let [left, top, compact, height] = panel(size, true);
+                assert!(left > x && compact < width && left + compact <= size.x);
+                assert!(top > y && top + height <= size.y);
             }
         }
     }

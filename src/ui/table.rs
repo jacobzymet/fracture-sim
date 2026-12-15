@@ -36,7 +36,7 @@ impl Hud {
         self.hovered = None;
         let w = size.x;
         let wide = w >= 930.;
-        if !s.hidden {
+        if !s.hidden && !s.help {
             self.hits.push((Action::None, [0., 0., w, TOP]));
             self.paint.rect(0., 0., w, TOP, BAR);
             self.back("Sandbox", Action::Lab, p);
@@ -95,18 +95,26 @@ impl Hud {
             }
             let (start, rail) = timeline(w);
             let hint = if s.ended {
-                "At rest"
+                "End of run"
             } else if s.last == 0 {
-                "Space to play"
+                "Press Space to play"
+            } else if s.tick < s.last {
+                "Recorded playback"
+            } else if s.paused {
+                "Paused · drag to rewind"
             } else {
-                "Drag to rewind"
+                "Recording · drag to rewind"
             };
             self.paint.text(hint, start, cy - 12., 13., false, QUIET);
-            let clock = format!(
-                "{:.2} / {:.2} s",
-                s.tick as f32 * physics_destruction_sim::sim::DT,
-                s.last as f32 * physics_destruction_sim::sim::DT
-            );
+            let now = s.tick as f32 * physics_destruction_sim::sim::DT;
+            let clock = if s.tick < s.last {
+                format!(
+                    "{now:.2} / {:.2} s",
+                    s.last as f32 * physics_destruction_sim::sim::DT
+                )
+            } else {
+                format!("{now:.2} s")
+            };
             self.paint.text(
                 &clock,
                 start + rail - self.paint.width(&clock, 13., true),
@@ -171,17 +179,28 @@ impl Hud {
             .enumerate()
             {
                 let cy = y + 111. + i as f32 * 31.;
-                self.paint.text(label, x + 24., cy, 14., false, QUIET);
-                self.paint.text(
-                    key,
-                    x + 516. - self.paint.width(key, 14., true),
-                    cy,
-                    14.,
-                    true,
-                    PAPER,
-                );
+                self.shortcut(label, key, x + 24., x + 516., cy, 14.);
             }
         }
         self.paint.submit(ctx, size, target);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn drag_maps_across_both_table_layouts() {
+        for width in [780., 929., 930., 1280., 3600.] {
+            let (start, rail) = timeline(width);
+            assert!(rail >= 320.);
+            for (x, expected) in [
+                (start - 1., 0.),
+                (start + rail * 0.25, 0.25),
+                (start + rail + 9., 1.),
+            ] {
+                assert!((table_fraction(width, x) - expected).abs() < 0.0001);
+            }
+        }
     }
 }

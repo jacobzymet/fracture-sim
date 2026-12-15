@@ -483,6 +483,11 @@ impl App {
         match action {
             Action::Lab if self.watch.is_none() => self.open_table(),
             Action::Lab | Action::Layout(_) => {}
+            Action::Tray => {
+                self.hud.folded = !self.hud.folded;
+                self.notice = None;
+                self.drag = Drag::Idle;
+            }
             Action::Replay => self.replay(),
             Action::Scrub | Action::Previous | Action::FirstBreak => {}
             Action::Effect(mode) => {
@@ -939,6 +944,9 @@ impl EventHandler for App {
             PageUp => self.action(Action::Choose(self.game.scene.offset(-1))),
             PageDown => self.action(Action::Choose(self.game.scene.offset(1))),
             V => self.switch_view(),
+            C if self.watch.is_none() && !mods.ctrl && !mods.logo && !mods.alt => {
+                self.action(Action::Tray)
+            }
             B if !mods.ctrl && !mods.alt && !mods.logo => {
                 self.action(Action::Effect(self.burst.next()))
             }
