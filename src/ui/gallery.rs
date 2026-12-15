@@ -87,11 +87,15 @@ impl Hud {
         self.paint
             .text("Scenes", x + pad, y + 31., 20., true, PAPER);
 
-        let summary = format!(
-            "{}  ·  {} blocks",
-            focus.name(),
-            thousands(BLOCKS[focus.index()] * selection.multiplier())
-        );
+        let summary = if focus == Scene::Skyline {
+            "Y to explore the city".to_owned()
+        } else {
+            format!(
+                "{}  ·  {} blocks",
+                focus.name(),
+                thousands(BLOCKS[focus.index()] * selection.multiplier())
+            )
+        };
         self.paint
             .text(&summary, x + pad + 92., y + 32., 13., false, QUIET);
         let right = x + w - pad;

@@ -1,4 +1,5 @@
 mod camera;
+mod city;
 mod display;
 mod focus;
 mod paint;
@@ -135,12 +136,16 @@ struct App {
     reel: Reel,
     watch: Option<Playback>,
     lab: Option<Box<tabletop::Lab>>,
+    city_return: Option<(Orbit, bool)>,
+    precision: bool,
     notice: Option<(&'static str, Instant)>,
     shown_flight: bool,
     return_hidden: bool,
     screenshot: Option<String>,
     offscreen: Option<(u32, u32)>,
     previous: Instant,
+    minimized: bool,
+    suspended: bool,
     fps_start: Instant,
     frames: u32,
     fps: u32,
@@ -201,6 +206,8 @@ impl App {
             reel,
             watch: None,
             lab: None,
+            city_return: None,
+            precision: false,
             notice: (!opt.demo && !opt.first_person).then_some((
                 "Click to launch     ·     Drag to orbit     ·     WASD to fly",
                 now + std::time::Duration::from_secs(8),
@@ -212,6 +219,8 @@ impl App {
                 .offscreen
                 .then_some((opt.width as u32, opt.height as u32)),
             previous: now,
+            minimized: false,
+            suspended: false,
             fps_start: now,
             frames: 0,
             fps: 0,
@@ -235,6 +244,28 @@ impl App {
     }
 
     fn draw_to(&mut self, size: Vec2, target: Option<RenderPass>) {
+        if self.city_return.is_some() {
+            if self.camera.fitted.is_some_and(|v| v != size) {
+                self.camera = Orbit::city(size);
+            }
+            let count =
+                self.renderer
+                    .draw_city(self.ctx.as_mut(), &self.camera, size.x / size.y, target);
+            self.hud.draw_city(
+                self.ctx.as_mut(),
+                size,
+                self.mouse,
+                target,
+                ui::CityStatus {
+                    count,
+                    flying: self.camera.first_person(),
+                    captured: self.captured,
+                    hidden: self.hidden,
+                    help: self.help,
+                },
+            );
+            return;
+        }
         if let Some(lab) = &self.lab {
             if self.camera.fitted.is_some_and(|v| v != size) {
                 self.camera = Orbit::table(lab.world.arrangement, size);
@@ -252,7 +283,7 @@ impl App {
                 size,
                 self.mouse,
                 target,
-                lab.status(self.hidden, self.help),
+                lab.status(self.hidden, self.help, &self.camera, size),
             );
             return;
         }
@@ -335,7 +366,7 @@ impl App {
             self.captured = active;
             window::set_cursor_grab(active);
             window::show_mouse(!active);
-            if active && !self.shown_flight {
+            if active && self.city_return.is_none() && !self.shown_flight {
                 self.shown_flight = true;
                 self.cue("W / S follow your view     ·     Q / E down and up     ·     Esc releases the mouse",5.5);
             } else {
@@ -352,6 +383,72 @@ impl App {
             text,
             Instant::now() + std::time::Duration::from_secs_f32(seconds),
         ));
+    }
+    fn toggle_city(&mut self) {
+        if let Some((camera, hidden)) = self.city_return.take() {
+            self.capture(false);
+            self.camera = camera;
+            self.hidden = hidden;
+        } else {
+            self.city_return = Some((self.camera, self.hidden));
+            self.capture(false);
+            self.camera = Orbit::city(extent());
+            self.hidden = false;
+        }
+        self.precision = false;
+        self.help = false;
+        self.renderer.invalidate();
+        self.notice = None;
+        self.previous = Instant::now();
+    }
+    fn city_key(&mut self, key: KeyCode, mods: KeyMods, repeat: bool) {
+        use KeyCode::*;
+        if mods.alt || mods.logo {
+            return;
+        }
+        self.precision = mods.ctrl || matches!(key, LeftControl | RightControl);
+        if matches!(key, Slash | F1) && !repeat {
+            self.action(Action::Help);
+            return;
+        }
+        if self.help {
+            if key == Escape {
+                self.action(Action::Help);
+            }
+            return;
+        }
+        if let Some(i) = Self::move_key(key) {
+            if !self.camera.first_person() {
+                self.camera.toggle_city();
+            }
+            if !self.captured {
+                self.capture(true);
+            }
+            self.movement[i] = true;
+            return;
+        }
+        match key {
+            Left => self.arrow[0] = true,
+            Right => self.arrow[1] = true,
+            Up => self.arrow[2] = true,
+            Down => self.arrow[3] = true,
+            _ if repeat => {}
+            Escape if self.captured => self.capture(false),
+            Escape if self.hidden => self.hidden = false,
+            Escape | Y => self.toggle_city(),
+            V => self.action(Action::Camera),
+            F => self.action(Action::Frame),
+            H => self.hidden = !self.hidden,
+            Equal | KpAdd => self.camera.zoom(1.),
+            Minus | KpSubtract => self.camera.zoom(-1.),
+            _ => {}
+        }
+    }
+    fn clear_window_input(&mut self) {
+        self.capture(false);
+        self.mouse = Vec2::splat(-1.);
+        self.shift = false;
+        self.precision = false;
     }
     fn simulate(&mut self) {
         self.renderer.remember_blocks(&self.game);
@@ -430,6 +527,25 @@ impl App {
     }
 
     fn action(&mut self, action: Action) {
+        if self.city_return.is_some() {
+            match action {
+                Action::City => self.toggle_city(),
+                Action::Camera => {
+                    self.camera.toggle_city();
+                    self.capture(self.camera.first_person());
+                }
+                Action::Frame => {
+                    self.capture(false);
+                    self.camera = Orbit::city(extent());
+                }
+                Action::Help => {
+                    self.help = !self.help;
+                    self.capture(false);
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.lab.is_some() {
             self.table_action(action);
             return;
@@ -482,6 +598,8 @@ impl App {
         }
         match action {
             Action::Lab if self.watch.is_none() => self.open_table(),
+            Action::City if self.watch.is_none() => self.toggle_city(),
+            Action::City => {}
             Action::Lab | Action::Layout(_) => {}
             Action::Tray => {
                 self.hud.folded = !self.hud.folded;
@@ -611,7 +729,11 @@ impl App {
             Drag::Slider(_) | Drag::Timeline => CursorIcon::EWResize,
             Drag::Pan | Drag::Orbit => CursorIcon::Move,
             _ => match self.hud.hit(self.mouse) {
-                Action::View if self.watch.is_some() || self.lab.is_some() => CursorIcon::Move,
+                Action::View
+                    if self.watch.is_some() || self.lab.is_some() || self.city_return.is_some() =>
+                {
+                    CursorIcon::Move
+                }
                 Action::View => CursorIcon::Crosshair,
                 Action::None => CursorIcon::Default,
                 Action::Change(_) | Action::Scrub => CursorIcon::EWResize,
@@ -645,6 +767,22 @@ fn pace(mut debt: f32, frame_time: f32, mut tick: impl FnMut() -> Duration) -> f
 impl EventHandler for App {
     fn update(&mut self) {
         let now = Instant::now();
+        let (w, h) = window::screen_size();
+        let suspended = self.screenshot.is_none()
+            && (self.minimized || focus::minimized() || !(w > 0. && h > 0.));
+        if suspended != self.suspended {
+            self.suspended = suspended;
+            self.clear_window_input();
+            self.previous = now;
+            self.fps_start = now;
+            self.frames = 0;
+        }
+        if suspended {
+            // Nonblocking backends continue delivering frames without a
+            // drawable. Yield the thread instead of busy-spinning offscreen.
+            std::thread::sleep(Duration::from_millis(12));
+            return;
+        }
         let dt = now.duration_since(self.previous).as_secs_f32().min(0.1);
         self.previous = now;
         if self.help || self.browsing.is_some() || self.screenshot.is_some() {
@@ -657,7 +795,9 @@ impl EventHandler for App {
         if self.captured {
             let move_by = camera::travel(self.movement, dt, self.shift);
             if move_by != Vec3::ZERO {
-                if let Some(w) = &self.watch {
+                if self.city_return.is_some() {
+                    self.camera.fly_city(move_by, self.precision, self.shift);
+                } else if let Some(w) = &self.watch {
                     let frame = self.reel.sample(w.position).frame;
                     self.camera.fly_with(move_by, |a, b| frame.blocked(a, b));
                 } else {
@@ -669,6 +809,9 @@ impl EventHandler for App {
             let [left, right, up, down] = self.arrow.map(|v| if v { 1. } else { 0. });
             self.camera
                 .rotate(vec2(left - right, up - down) * dt * 160.);
+        }
+        if self.city_return.is_some() {
+            return;
         }
         if let Some(lab) = &mut self.lab {
             lab.update(dt);
@@ -684,6 +827,9 @@ impl EventHandler for App {
     }
 
     fn draw(&mut self) {
+        if self.suspended {
+            return;
+        }
         if let Some((w, h)) = self.offscreen {
             if let Err(err) = self.capture_offscreen(w, h) {
                 eprintln!("Offscreen rendering failed: {err}");
@@ -713,11 +859,14 @@ impl EventHandler for App {
     }
 
     fn raw_mouse_motion(&mut self, dx: f32, dy: f32) {
-        if self.captured {
+        if !self.suspended && self.captured {
             self.camera.rotate(vec2(dx, dy));
         }
     }
     fn mouse_motion_event(&mut self, x: f32, y: f32) {
+        if self.suspended || self.minimized {
+            return;
+        }
         if self.captured {
             return;
         }
@@ -731,9 +880,12 @@ impl EventHandler for App {
         self.handle_drag(self.mouse - before);
     }
     fn mouse_button_down_event(&mut self, btn: MouseButton, x: f32, y: f32) {
+        if self.suspended || self.minimized {
+            return;
+        }
         if self.captured {
             match btn {
-                MouseButton::Left => self.launch(extent() * 0.5),
+                MouseButton::Left if self.city_return.is_none() => self.launch(extent() * 0.5),
                 MouseButton::Right => self.capture(false),
                 _ => {}
             }
@@ -768,7 +920,11 @@ impl EventHandler for App {
             self.drag = match btn {
                 MouseButton::Middle => Drag::Pan,
                 MouseButton::Left | MouseButton::Right if self.shift => Drag::Pan,
-                MouseButton::Left if self.watch.is_some() || self.lab.is_some() => Drag::Orbit,
+                MouseButton::Left
+                    if self.watch.is_some() || self.lab.is_some() || self.city_return.is_some() =>
+                {
+                    Drag::Orbit
+                }
                 MouseButton::Left => Drag::Pending(self.mouse),
                 MouseButton::Right => Drag::Orbit,
                 _ => Drag::Idle,
@@ -776,6 +932,9 @@ impl EventHandler for App {
         }
     }
     fn mouse_button_up_event(&mut self, btn: MouseButton, x: f32, y: f32) {
+        if self.suspended || self.minimized {
+            return;
+        }
         if self.captured {
             return;
         }
@@ -793,6 +952,9 @@ impl EventHandler for App {
         self.drag = Drag::Idle;
     }
     fn mouse_wheel_event(&mut self, _: f32, y: f32) {
+        if self.suspended || self.minimized {
+            return;
+        }
         if self.help || self.browsing.is_some() {
             return;
         }
@@ -803,7 +965,7 @@ impl EventHandler for App {
         } else {
             y
         };
-        if self.watch.is_some() || self.lab.is_some() {
+        if self.watch.is_some() || self.lab.is_some() || self.city_return.is_some() {
             if !self.camera.first_person() {
                 self.camera.zoom(ticks.clamp(-6., 6.));
             }
@@ -818,8 +980,15 @@ impl EventHandler for App {
         }
     }
     fn key_down_event(&mut self, key: KeyCode, mods: KeyMods, repeat: bool) {
+        if self.suspended || self.minimized {
+            return;
+        }
         use KeyCode::*;
         self.shift = mods.shift || matches!(key, LeftShift | RightShift);
+        if self.city_return.is_some() {
+            self.city_key(key, mods, repeat);
+            return;
+        }
         if self.lab.is_some() {
             self.table_key(key, mods, repeat);
             return;
@@ -845,6 +1014,18 @@ impl EventHandler for App {
             return;
         }
         if self.help {
+            return;
+        }
+        if key == Y
+            && !repeat
+            && !mods.alt
+            && !mods.logo
+            && !mods.ctrl
+            && self.watch.is_none()
+            && (self.browsing.is_none() || self.browsing == Some(Scene::Skyline))
+        {
+            self.browsing = None;
+            self.action(Action::City);
             return;
         }
         if key == G
@@ -967,6 +1148,7 @@ impl EventHandler for App {
         }
     }
     fn key_up_event(&mut self, key: KeyCode, mods: KeyMods) {
+        self.precision = mods.ctrl && !matches!(key, KeyCode::LeftControl | KeyCode::RightControl);
         self.shift = mods.shift && !matches!(key, KeyCode::LeftShift | KeyCode::RightShift);
         if let Some(i) = Self::move_key(key) {
             self.movement[i] = false;
@@ -984,12 +1166,11 @@ impl EventHandler for App {
         self.capture(false);
     }
     fn window_minimized_event(&mut self) {
-        self.capture(false);
-        self.drag = Drag::Idle;
-        self.arrow = [false; 4];
-        self.shift = false;
+        self.minimized = true;
+        self.clear_window_input();
     }
     fn window_restored_event(&mut self) {
+        self.minimized = false;
         self.previous = Instant::now();
     }
 }

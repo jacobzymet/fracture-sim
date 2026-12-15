@@ -68,9 +68,24 @@ impl Lab {
         }
     }
 
-    pub fn status(&self, hidden: bool, help: bool) -> ui::TableStatus {
+    pub fn status(&self, hidden: bool, help: bool, camera: &Orbit, size: Vec2) -> ui::TableStatus {
+        let mut centers = [None; 2];
+        if self.world.arrangement == Arrangement::Ballast && !hidden && !help {
+            let proj = camera.view_proj(size.x / size.y);
+            for (slot, p) in centers.iter_mut().zip(self.world.centers(self.phase())) {
+                let q = proj * p.extend(1.);
+                if q.w > 0. {
+                    let ndc = q.truncate() / q.w;
+                    let p = (ndc.truncate() * vec2(1., -1.) * 0.5 + Vec2::splat(0.5)) * size;
+                    if p.x > 10. && p.x < size.x - 10. && p.y > 72. && p.y < size.y - 76. {
+                        *slot = Some(p);
+                    }
+                }
+            }
+        }
         ui::TableStatus {
             layout: self.world.arrangement,
+            centers,
             tick: self.world.tick(),
             last: self.world.last(),
             ended: self.world.at_end(),
@@ -176,6 +191,8 @@ impl App {
             Key1 => self.table_action(Action::Layout(Arrangement::Spiral)),
             Key2 => self.table_action(Action::Layout(Arrangement::Balance)),
             Key3 => self.table_action(Action::Layout(Arrangement::Cascade)),
+            Key4 => self.table_action(Action::Layout(Arrangement::Ballast)),
+            Key5 => self.table_action(Action::Layout(Arrangement::Drop)),
             _ => {}
         }
     }

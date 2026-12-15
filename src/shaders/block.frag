@@ -65,7 +65,20 @@ void main() {
     float ao = 1.0;
     float shine = 0.0;
     float weather;
-    if (kind < 0.5) {
+    if (kind < 0.5 && Lot.w < 0.0) {
+        vec2 p = world.xz;
+        float bank = abs(p.x - 78.0 - 0.22*p.y) - 61.0;
+        vec2 street = abs(fract(vec2(p.x+2.5,p.y+28.0)/vec2(61.0,56.0))-0.5)*vec2(61.0,56.0);
+        float boundary = max(abs(p.x)/635.0, abs(p.y)/415.0);
+        float pavement = (1.0-smoothstep(4.1,5.5,min(street.x,street.y)))
+                       * (1.0-smoothstep(0.90,1.21,boundary));
+        float park = smoothstep(0.38,0.72,materialNoise(p*0.023));
+        vec3 surface = mix(vec3(0.45,0.45,0.416),vec3(0.32,0.39,0.315),park);
+        vec3 sea = vec3(0.19,0.325,0.364) + 0.042*materialNoise(p*vec2(0.10,0.018));
+        albedo = mix(sea,mix(surface,vec3(0.235,0.254,0.260),pavement),smoothstep(-0.5,1.5,bank));
+        albedo = mix(albedo,vec3(0.360,0.421,0.367),smoothstep(1.05,2.8,boundary)*0.67);
+        shine = (1.0-smoothstep(-0.5,1.5,bank))*0.16;
+    } else if (kind < 0.5) {
         vec2 p = world.xz;
         vec2 pixel = max(fwidth(p), vec2(0.001));
         vec2 joint = abs(fract((p + 6.0) / 12.0) - 0.5) * 12.0;
@@ -81,6 +94,24 @@ void main() {
         paint = max(paint, marks * stripe(edge - 8.2, 0.11, max(pixel.x, pixel.y)));
         albedo = mix(albedo, vec3(0.88,0.71,0.39), paint * (0.54 + weather));
         albedo += 0.035 * grain;
+    } else if (kind >= 10.0) {
+        // Use filtered facade stripes, not geometry for every floor.
+        // At a distance the glazing smoothly resolves into a solid color.
+        float horizontal=abs(n.z)*world.x+abs(n.x)*world.z;
+        vec2 face=vec2(horizontal/3.8,world.y/5.1);
+        vec2 pixel=clamp(fwidth(face),vec2(0.001),vec2(1.0));
+        vec2 line=abs(fract(face)-0.5);
+        vec2 windowBand=smoothstep(vec2(0.10)-pixel*0.5,vec2(0.10)+pixel*0.5,line);
+        float detail=(1.0-windowBand.y*0.42)*(1.0-windowBand.x*0.21);
+        float glazed=(1.0-abs(n.y))*(1.0-max(pixel.x,pixel.y));
+        float reflective=0.5+0.5*reflect(-view,n).y;
+        vec3 facade=kind<10.5 ? vec3(0.44,0.63,0.69) :
+                   kind<11.5 ? vec3(0.48,0.55,0.60) :
+                   kind<12.5 ? vec3(0.73,0.66,0.525) :
+                   kind<13.5 ? vec3(0.62,0.66,0.66) : vec3(0.39,0.395,0.36);
+        albedo=facade*mix(0.91+0.18*reflective,0.90+0.25*detail,glazed);
+        ao=0.7+0.3*smoothstep(0.0,100.0,world.y);
+        shine=0.10*pow(1.0-abs(dot(n,view)),3.0);
     } else if (kind > 6.5) {
         // Glazed tile faces. Edge highlights travel with the tile rather
         // than swimming through world-space texture as the pieces turn.
@@ -134,6 +165,6 @@ void main() {
     ambient *= 0.78 + 0.22 * sun;
     vec3 lit = albedo * (ambient * ao + vec3(0.645,0.588,0.506) * cosine * sun) + shine;
     float fog = smoothstep(Lot.z * 1.07, Lot.z * 3.1, distanceToEye);
-    fog = max(fog,smoothstep(1350.0,1840.0,distanceToEye));
+    fog = max(fog,Lot.w<0.0 ? smoothstep(1510.0,3350.0,distanceToEye) : smoothstep(1350.0,1840.0,distanceToEye));
     color = vec4(mix(lit, vec3(0.792,0.827,0.841),fog),1.0);
 }
