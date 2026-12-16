@@ -60,6 +60,10 @@ struct Lot {
     drawing: Vec<BlockBox>,
 }
 
+fn panel_size(n: usize) -> i32 {
+    ((n as f32 / 128.).cbrt().ceil() as i32).clamp(3, 44)
+}
+
 fn shift(mut blocks: Vec<BlockBox>, base: IVec3) -> Vec<BlockBox> {
     for b in &mut blocks {
         b.min += base;
@@ -372,16 +376,9 @@ impl Grid {
         }
         dist
     }
-    fn lose_unreachable(&mut self) -> Vec<(usize, u8)> {
-        self.support_field()
-            .into_iter()
-            .zip(&mut self.cells)
-            .enumerate()
-            .filter(|(_, (cost, v))| *cost == u8::MAX && **v != 0)
-            .map(|(i, (_, v))| (i, std::mem::take(v)))
-            .collect()
-    }
-    #[cfg(test)]
+    // This full support pass already owns one byte per cell. Reuse it
+    // directly as a material mask, avoiding a (usize, u8) per detached
+    // cell followed by a second dense allocation to partition those cells.
     fn detach_unsupported(&mut self) -> Vec<u8> {
         let mut dist = self.support_field();
         for (cost, kind) in dist.iter_mut().zip(&mut self.cells) {
@@ -392,6 +389,15 @@ impl Grid {
             };
         }
         dist
+    }
+
+    fn pack_detached(&self, detached: Vec<u8>) -> Vec<BlockBox> {
+        let count = detached.iter().filter(|&&kind| kind != 0).count();
+        if count == 0 {
+            Vec::new()
+        } else {
+            self.partition(detached, panel_size(count), false)
+        }
     }
 
     // Sweep in intervals smaller than half a block. Check sphere to closest
@@ -481,37 +487,41 @@ impl Grid {
             return Fracture::default();
         }
         let edge = ((cut.len() as f32 / 108.).cbrt().ceil() as i32).clamp(1, 10);
-        let panel = |n: usize| ((n as f32 / 128.).cbrt().ceil() as i32).clamp(3, 44);
-        let mut cache = self.cache.take();
-        let mut lost = if let Some(c) = &mut cache {
-            c.repair(self, &cut)
-        } else {
-            self.lose_unreachable()
-        };
-        // Reachability alone can keep a broad shape hanging from one last
-        // bond. Release that section, not its undamaged neighbor. A gallery
-        // crossing a section boundary may also lose an incoming path.
-        let (mut extra, lean) = self.release_overhangs(&cut);
-        if !extra.is_empty() {
-            if self.sections > 1 {
-                if let Some(c) = &mut cache {
-                    lost.append(&mut c.repair(self, &extra));
+        let (dropped, lean) = if let Some(mut cache) = self.cache.take() {
+            // Small edits still benefit from the sparse, incremental cache.
+            let mut lost = cache.repair(self, &cut);
+            let mut extra = Vec::new();
+            let lean = self.release_overhangs(&cut, |i, kind| extra.push((i, kind)));
+            if !extra.is_empty() {
+                if self.sections > 1 {
+                    lost.append(&mut cache.repair(self, &extra));
                 } else {
-                    lost.append(&mut self.lose_unreachable());
+                    // No remaining path runs downward through the removed top.
+                    for &(i, _) in &extra {
+                        cache.cost[i] = u8::MAX;
+                    }
                 }
-            } else if let Some(c) = &mut cache {
-                // No remaining path runs downward through the removed top.
-                for &(i, _) in &extra {
-                    c.cost[i] = u8::MAX;
+                lost.append(&mut extra);
+            }
+            cache.update_mesh(self, &cut, &lost);
+            self.cache = Some(cache);
+            (self.fragments(&lost, panel_size(lost.len()), false), lean)
+        } else {
+            let mut detached = self.detach_unsupported();
+            let mut released = false;
+            let lean = self.release_overhangs(&cut, |i, kind| {
+                detached[i] = kind;
+                released = true;
+            });
+            if released && self.sections > 1 {
+                // A gallery crossing sections may have lost an incoming
+                // path. The second mask is disjoint from the first one.
+                for (tile, next) in detached.iter_mut().zip(self.detach_unsupported()) {
+                    *tile |= next;
                 }
             }
-            lost.append(&mut extra);
-        }
-        if let Some(c) = &mut cache {
-            c.update_mesh(self, &cut, &lost);
-        }
-        self.cache = cache;
-        let dropped = self.fragments(&lost, panel(lost.len()), false);
+            (self.pack_detached(detached), lean)
+        };
         Fracture {
             hit: self.fragments(&cut, edge, true),
             dropped,
@@ -607,6 +617,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dense_drop_preserves_sparse_partition_order_and_materials() {
+        for seed in 0..24 {
+            let mut g = Grid::new(ivec3(19, 31, 17), 1);
+            if seed != 0 {
+                g.fill([2, 0, 1], [6, 2, 10], 1);
+                g.fill([3, 4, 1], [12, 21, 13], 2);
+                g.fill([7, 8, 4], [8, 10, 8], 5);
+                for (i, kind) in g.cells.iter_mut().enumerate() {
+                    if noise(i as u32 + seed * 71) < seed as f32 / 50. {
+                        *kind = 0;
+                    }
+                }
+            }
+            let before = g.count();
+            let mask = g.detach_unsupported();
+            let sparse: Vec<_> = mask
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|&(_, v)| v != 0)
+                .collect();
+            let expected = g.fragments(&sparse, panel_size(sparse.len()), false);
+            let actual = g.pack_detached(mask);
+            assert_eq!(actual.len(), expected.len());
+            assert_eq!(
+                g.count() + actual.iter().map(|b| b.count()).sum::<usize>(),
+                before
+            );
+            for (a, b) in actual.iter().zip(&expected) {
+                assert_eq!((a.min, a.size, a.material), (b.min, b.size, b.material));
+            }
+        }
+    }
+
+    #[test]
     fn layered_walk_matches_full_search_on_discontinuous_and_repeated_masks() {
         for seed in 0..96u32 {
             let mut g = Grid::new(
@@ -695,8 +740,7 @@ mod tests {
                 split.cells == reference.cells,
                 "different occupancy in lot {i}"
             );
-            let volume =
-                |boxes: Vec<BlockBox>| boxes.into_iter().map(BlockBox::count).sum::<usize>();
+            let volume = |boxes: Vec<BlockBox>| boxes.into_iter().map(|b| b.count()).sum::<usize>();
             assert_eq!(volume(split.render_boxes()), split.count());
             assert_eq!(volume(split.anchored_boxes()), split.count());
         }
@@ -724,7 +768,7 @@ mod tests {
         assert_eq!(
             fine.render_boxes()
                 .into_iter()
-                .map(BlockBox::count)
+                .map(|b| b.count())
                 .sum::<usize>(),
             fine.count()
         );

@@ -51,12 +51,15 @@ impl Grid {
         }
     }
 
-    pub(super) fn release_overhangs(&mut self, cut: &[(usize, u8)]) -> (Vec<(usize, u8)>, Vec3) {
+    pub(super) fn release_overhangs(
+        &mut self,
+        cut: &[(usize, u8)],
+        mut emit: impl FnMut(usize, u8),
+    ) -> Vec3 {
         let w = self.dim.x as usize;
         let h = self.dim.y as usize;
         let d = self.dim.z as usize;
         let plane = w * d;
-        let mut release = Vec::new();
         let mut lean = Vec3::ZERO;
         for s in 0..self.sections {
             let left = s * w / self.sections;
@@ -98,21 +101,22 @@ impl Grid {
                 if remaining.cells * 4 > original.cells && !asymmetric {
                     continue;
                 }
-                let before = release.len();
+                let mut released = false;
                 for row in ((y + 1) * plane..self.cells.len()).step_by(w) {
                     for (i, kind) in self.cells[row + left..row + right].iter_mut().enumerate() {
                         if *kind != 0 {
-                            release.push((row + left + i, std::mem::take(kind)));
+                            emit(row + left + i, std::mem::take(kind));
+                            released = true;
                         }
                     }
                 }
-                if release.len() != before {
+                if released {
                     lean += shift.normalize_or_zero();
                 }
                 break;
             }
         }
-        (release, lean.normalize_or_zero())
+        lean.normalize_or_zero()
     }
 }
 
