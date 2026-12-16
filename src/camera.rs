@@ -216,6 +216,67 @@ impl Orbit {
     }
 }
 
+/// Visual-only camera tremor and cannon launch recoil. Applied solely to the
+/// rendered view matrix so orbit state, framing and ray picking stay exact.
+#[derive(Clone, Copy, Default)]
+pub struct Shake {
+    trauma: f32,
+    recoil: f32,
+    time: f32,
+}
+
+impl Shake {
+    pub fn clear(&mut self) {
+        self.trauma = 0.;
+        self.recoil = 0.;
+    }
+
+    pub fn add_trauma(&mut self, amount: f32) {
+        if amount.is_finite() && amount > 0. {
+            self.trauma = (self.trauma + amount).min(1.);
+        }
+    }
+
+    pub fn add_recoil(&mut self, amount: f32) {
+        if amount.is_finite() && amount > 0. {
+            self.recoil = (self.recoil + amount).min(1.);
+        }
+    }
+
+    pub fn tick(&mut self, dt: f32, rate: f32) {
+        self.time = (self.time + dt * (0.45 + 0.55 * rate)) % 1000.;
+        self.trauma = (self.trauma - dt * 1.45).max(0.);
+        self.recoil = (self.recoil - dt * 4.5).max(0.);
+    }
+
+    pub fn apply(&self, mut cam: Orbit) -> Orbit {
+        let t2 = self.trauma * self.trauma;
+        let r2 = self.recoil * self.recoil;
+        if t2 < 1e-4 && r2 < 1e-4 {
+            return cam;
+        }
+        let t = self.time;
+        let n1 = (t * 29.7).sin() * 0.65 + (t * 53.1).sin() * 0.35;
+        let n2 = (t * 37.3 + 1.4).sin() * 0.65 + (t * 61.9 + 0.7).sin() * 0.35;
+        let yaw_j = n1 * t2 * 0.014;
+        let pitch_j = n2 * t2 * 0.011 - r2 * 0.016;
+        let out = cam.out();
+        if let Some(view) = &mut cam.flight {
+            let right = Vec3::Y.cross(out).normalize_or_zero();
+            view.yaw += yaw_j;
+            view.pitch = (view.pitch + pitch_j).clamp(-1.54, 1.54);
+            view.eye += right * (n1 * t2 * 0.28) + out * (r2 * 0.45);
+        } else {
+            cam.yaw += yaw_j;
+            cam.pitch = (cam.pitch + pitch_j).clamp(0.015, 1.53);
+            let scale = (cam.distance * 0.0045).clamp(0.15, 1.8);
+            cam.distance += r2 * scale * 2.2;
+            cam.focus += Vec3::Y * (n2 * t2 * scale);
+        }
+        cam
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

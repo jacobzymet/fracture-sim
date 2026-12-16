@@ -3,12 +3,16 @@
 //! Only the anchored lattice participates in the bond rule in grid.rs.
 mod burst;
 mod carried;
+mod dust;
 pub mod gravity;
+mod sound;
 mod workers;
 use crate::grid::{noise, BlockBox, Grid, Scene};
 pub use burst::Burst;
+pub use dust::PlumeKind;
 use glam::{vec3, Quat, Vec3};
 use rapier3d::prelude::*;
+pub use sound::{MotionAudio, SoundEvent, SoundKind};
 
 pub const DT: f32 = 1. / 90.;
 pub const MIN_SIZE: f32 = 0.65;
@@ -51,6 +55,13 @@ const MAX_BALLS: usize = 14;
 // Spend collision work on the largest moving groups. Further fragments
 // continue in the persistent visual layer instead of being deleted.
 pub const MAX_RUBBLE: usize = 1024;
+// Debris uses predictive (soft) contacts rather than swept shape casts.
+// Rapier's swept pass computes nonlinear impact times between each fast body
+// and every neighbour it touches; with hundreds of tumbling pieces landing in
+// one pile that pass alone took hundreds of milliseconds per tick. Predictive
+// contacts look ahead by each pair's relative motion, up to this distance,
+// so a resting pile costs no more than ordinary contacts.
+const DEBRIS_LOOKAHEAD: f32 = 2.;
 
 fn na_vec(v: Vec3) -> Vector<f32> {
     Vector::new(v.x, v.y, v.z)
@@ -61,8 +72,9 @@ fn game_vec(v: &Vector<f32>) -> Vec3 {
 }
 
 // The distance a falling tile travels in a tick can exceed its thickness.
-// Use swept contacts for moving boxes here and on the gravity tabletop.
-// Rapier activates these checks only when motion warrants them.
+// The small gravity tabletop uses swept contacts for its moving boxes;
+// Rapier activates these checks only when motion warrants them. Sandbox
+// debris uses the cheaper predictive contacts described above instead.
 fn loose_block() -> RigidBodyBuilder {
     RigidBodyBuilder::dynamic().ccd_enabled(true)
 }
@@ -71,16 +83,21 @@ struct Ball {
     handle: RigidBodyHandle,
     radius: f32,
     weight: f32,
+    energy: f32,
+    hits: u8,
     age: u32,
     spent: bool,
     burst: Burst,
+    last_vel: Vec3,
 }
 
 struct Rubble {
     handle: RigidBodyHandle,
     group: BlockBox,
-    last_vertical: f32,
-    can_split: bool,
+    last_vel: Vec3,
+    splits_left: u8,
+    hit_cooldown: u8,
+    crush_cooldown: u8,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -147,7 +164,12 @@ pub struct Sandbox {
     balls: Vec<Ball>,
     rubble: Vec<Rubble>,
     carried: Vec<carried::Carried>,
+    carried_landings: Vec<(u64, Vec3, f32, f32)>,
     pops: Vec<burst::Pop>,
+    plumes: Vec<dust::Plume>,
+    sounds: Vec<SoundEvent>,
+    motion: MotionAudio,
+    crush_cooldown: u8,
 }
 
 impl Sandbox {
@@ -203,7 +225,12 @@ impl Sandbox {
             balls: Vec::new(),
             rubble: Vec::with_capacity(MAX_RUBBLE),
             carried: Vec::new(),
+            carried_landings: Vec::new(),
             pops: Vec::new(),
+            plumes: Vec::with_capacity(64),
+            sounds: Vec::with_capacity(32),
+            motion: MotionAudio::default(),
+            crush_cooldown: 0,
         };
         sim.colliders.insert(
             ColliderBuilder::halfspace(Vector::y_axis())
@@ -214,6 +241,25 @@ impl Sandbox {
             sim.rebuild_anchored(group);
         }
         sim
+    }
+
+    pub(super) fn push_sound(&mut self, event: SoundEvent) {
+        // Bound the queue so headless callers that never drain audio cues
+        // never grow memory across long runs.
+        if self.sounds.len() >= 64 {
+            self.sounds.remove(0);
+        }
+        self.sounds.push(event);
+    }
+
+    /// Drain sound cues emitted since the previous call.
+    pub fn take_sounds(&mut self) -> Vec<SoundEvent> {
+        std::mem::take(&mut self.sounds)
+    }
+
+    /// Latest continuous motion summary for falling air-rush and rubble rumble.
+    pub fn motion_audio(&self) -> MotionAudio {
+        self.motion
     }
 
     pub fn dimensions(&self) -> Vec3 {
@@ -318,10 +364,11 @@ impl Sandbox {
         }
         let mut pos = origin;
         pos.y = pos.y.max(radius + 0.02);
+        let vel = dir * (BASE_SPEED * settings.speed);
         let handle = self.bodies.insert(
             RigidBodyBuilder::dynamic()
                 .translation(na_vec(pos))
-                .linvel(na_vec(dir * (BASE_SPEED * settings.speed)))
+                .linvel(na_vec(vel))
                 .angular_damping(1.0)
                 .ccd_enabled(true),
         );
@@ -337,9 +384,38 @@ impl Sandbox {
             handle,
             radius,
             weight: settings.weight,
+            energy: settings.weight
+                * settings.speed
+                * (radius / DEFAULT_SIZE).clamp(0.45, 2.2)
+                * 1.45,
+            hits: 0,
             age: 0,
             spent: false,
             burst,
+            last_vel: vel,
+        });
+        self.emit_plume(
+            pos + dir * (radius * 0.6),
+            dir * (8. + 6. * settings.speed) + Vec3::Y * 1.4,
+            (radius * 0.7).clamp(1.0, 5.0),
+            95,
+            PlumeKind::MuzzleSmoke,
+        );
+        self.emit_plume(
+            pos + dir * (radius * 0.5),
+            dir * 3.,
+            (radius * 0.65).clamp(0.9, 4.2),
+            12,
+            PlumeKind::Flash,
+        );
+        self.push_sound(SoundEvent {
+            position: pos,
+            kind: SoundKind::Launch {
+                radius,
+                speed: settings.speed,
+                weight: settings.weight,
+                burst,
+            },
         });
         self.stats.launches += 1;
         self.refresh_counts();
@@ -350,38 +426,64 @@ impl Sandbox {
         block: BlockBox,
         contact: Vec3,
         impulse: Vec3,
+        pivot: Option<Vec3>,
         immediate: bool,
         rigid: bool,
     ) {
-        let center = block.center(self.grid.origin) * self.detail.cell_size();
+        let cell = self.detail.cell_size();
+        let center = block.center(self.grid.origin) * cell;
         let seed = (self.stats.broken as u32).wrapping_add(self.rubble.len() as u32);
         let random = vec3(noise(seed + 91), noise(seed + 315), noise(seed + 107)) * 2. - 1.;
-        let mass_scale = (block.count() as f32).cbrt() * self.detail.cell_size();
+        let volume = block.count() as f32 * cell * cell * cell;
+        let mass_scale = volume.cbrt();
         let (linear, angular) = if immediate {
             let spread = (center - contact).normalize_or_zero();
+            let torque = spread.cross(impulse) * (0.20 / mass_scale.max(0.5));
             (
-                (impulse + spread * 12. + random * 4. + Vec3::Y * 2.) / mass_scale.sqrt(),
-                random * (7. / mass_scale),
+                (impulse + spread * 13.5 + random * 3.8 + Vec3::Y * 2.4) / mass_scale.sqrt(),
+                torque + random * (5.5 / mass_scale),
+            )
+        } else if let Some(hinge) = pivot.filter(|_| impulse.length_squared() > 0.04) {
+            // Coherent rigid-body toppling around the fractured hinge so tall
+            // structures tilt over as a cracking monolith before shattering.
+            let dir = vec3(impulse.x, 0., impulse.z).normalize_or_zero();
+            let axis = Vec3::Y.cross(dir).normalize_or_zero();
+            let tall = (self.dimensions().y - hinge.y).max(16.);
+            let omega_mag = (0.28 / (tall / 45.).max(1.).sqrt()).clamp(0.11, 0.32);
+            let omega = axis * omega_mag;
+            let rel = center - hinge;
+            (
+                omega.cross(rel) + dir * 0.75 + random * 0.24,
+                omega + random * (0.16 / mass_scale.max(0.5)),
             )
         } else {
-            // Give the loosened group a common lean, more visible at the
-            // top. Differences between pieces let it open as it descends.
+            // Symmetric release: drop under gravity with mild outward opening.
+            let outward = vec3(center.x - contact.x, 0., center.z - contact.z).normalize_or_zero();
             let lift = (center.y / self.dimensions().y).clamp(0., 1.);
             (
-                random * 0.32 + impulse * (0.6 + 6.5 * lift),
-                random * (0.38 / mass_scale) + Vec3::Y.cross(impulse) * 0.17,
+                random * 0.32 + outward * 0.45 + impulse * (0.6 + 6.5 * lift),
+                random * (0.36 / mass_scale) + Vec3::Y.cross(impulse) * 0.17,
             )
         };
         if !rigid {
             self.carry(block, center, Quat::IDENTITY, linear, false);
             return;
         }
+        let splits_left = if volume >= 64. {
+            3
+        } else if volume >= 16. {
+            2
+        } else if volume >= 4. {
+            1
+        } else {
+            0
+        };
         self.insert_piece(
             block,
             Isometry::translation(center.x, center.y, center.z),
             na_vec(linear),
             na_vec(angular),
-            true,
+            splits_left,
         );
     }
 
@@ -391,37 +493,45 @@ impl Sandbox {
         pose: Isometry<f32>,
         linear: Vector<f32>,
         angular: Vector<f32>,
-        can_split: bool,
+        splits_left: u8,
     ) {
         let h = self.bodies.insert(
-            loose_block()
+            RigidBodyBuilder::dynamic()
+                .soft_ccd_prediction(DEBRIS_LOOKAHEAD)
                 .position(pose)
                 .linvel(linear)
                 .angvel(angular)
-                .linear_damping(0.12)
-                .angular_damping(0.65),
+                .linear_damping(0.10)
+                .angular_damping(0.58),
         );
         let e = (block.size.as_vec3() * 0.5 - Vec3::splat(0.018)) * self.detail.cell_size();
+        let (friction, restitution) = match block.material {
+            5 => (0.64, 0.11),
+            2 => (0.88, 0.04),
+            _ => (0.84, 0.055),
+        };
         self.colliders.insert_with_parent(
             ColliderBuilder::cuboid(e.x, e.y, e.z)
                 // Preserve mass when splitting despite small contact gaps.
                 .mass(block.count() as f32 * self.detail.cell_size().powi(3))
-                .friction(0.8)
-                .restitution(0.06),
+                .friction(friction)
+                .restitution(restitution),
             h,
             &mut self.bodies,
         );
         self.rubble.push(Rubble {
             handle: h,
             group: block,
-            last_vertical: linear.y,
-            can_split,
+            last_vel: game_vec(&linear),
+            splits_left,
+            hit_cooldown: 4,
+            crush_cooldown: 12,
         });
     }
 
-    // A falling panel can crack a second time when it actually lands. Use
-    // local lattice axes so the children exactly reconstruct a rotated parent;
-    // both inherit its angular motion and velocity at their own centers.
+    // A falling panel can crack progressively across multiple high-energy
+    // impacts. Local lattice axes reconstruct a rotated parent exactly, and
+    // both children inherit its angular motion and exact linear momentum.
     fn split_piece(&mut self, i: usize) {
         let old = self.rubble.swap_remove(i);
         let body = &self.bodies[old.handle];
@@ -437,6 +547,7 @@ impl Sandbox {
         b.min[axis] += a.size[axis];
         b.size[axis] -= a.size[axis];
         debug_assert!(a.count() > 0 && a.count() + b.count() == block.count());
+        let next_splits = old.splits_left.saturating_sub(1);
         for part in [a, b] {
             let local = (part.local_center() - block.local_center()) * self.detail.cell_size();
             let offset = pose.rotation * na_vec(local);
@@ -444,26 +555,54 @@ impl Sandbox {
             child.translation.vector += offset;
             // Symmetric separation around the original center of mass.
             let v = linear + angular.cross(&offset) + offset * 0.24;
-            self.insert_piece(part, child, v, angular, false);
+            self.insert_piece(part, child, v, angular, next_splits);
         }
         self.stats.splits += 1;
+        let cell = self.detail.cell_size();
+        let volume = block.count() as f32 * cell * cell * cell;
+        let pos = game_vec(&pose.translation.vector);
+        self.emit_plume(
+            pos,
+            game_vec(&linear) * 0.15 + Vec3::Y * 1.4,
+            (volume.cbrt() * 0.85).clamp(1.2, 10.),
+            145,
+            PlumeKind::ConcreteDust,
+        );
+        self.push_sound(SoundEvent {
+            position: pos,
+            kind: SoundKind::Split { volume },
+        });
     }
 
     fn settle_and_split(&mut self) {
         let cell = self.detail.cell_size();
-        let mut queue = [0usize; 6];
+        let grav_dv = vec3(0., -32. * DT, 0.);
+        let mut queue = [0usize; 10];
         let mut n = 0;
         let room = MAX_RUBBLE
             .saturating_sub(self.rubble.len())
             .min(queue.len());
+        self.crush_cooldown = self.crush_cooldown.saturating_sub(1);
+        // Keep only the loudest few discrete collisions per tick so massive
+        // collapses stay crisp without spawning hundreds of voices at once.
+        let mut top_hits: [(f32, Vec3, f32, f32); 4] = [(0., Vec3::ZERO, 0., 0.); 4];
+        let mut ground_dust: Option<(f32, Vec3, f32, f32)> = None;
+        let mut crush_candidate: Option<(f32, usize, Vec3, Vec3, f32, f32)> = None;
+        let mut rumble_energy = 0.0_f32;
+        let mut falling_energy = 0.0_f32;
+        let mut weighted_center = Vec3::ZERO;
+        let mut center_weight = 0.0_f32;
         for (i, piece) in self.rubble.iter_mut().enumerate() {
             // IndexMut flags a Rapier body as modified. Don't enqueue an
             // unchanged body (including sleepers) just to inspect its pose.
             let b = &self.bodies[piece.handle];
             if b.is_sleeping() {
-                piece.last_vertical = 0.;
+                piece.last_vel = Vec3::ZERO;
+                piece.hit_cooldown = 0;
                 continue;
             }
+            piece.hit_cooldown = piece.hit_cooldown.saturating_sub(1);
+            piece.crush_cooldown = piece.crush_cooldown.saturating_sub(1);
             let half = (piece.group.size.as_vec3() * 0.5 - 0.018) * cell;
             if b.translation().y < half.element_sum() {
                 // A fast chip can cross the ground between solver contacts.
@@ -483,29 +622,218 @@ impl Sandbox {
                     }
                 }
             }
-            let current = self.bodies[piece.handle].linvel().y;
-            if piece.can_split
+            let b = &self.bodies[piece.handle];
+            let vel = game_vec(b.linvel());
+            let pos = game_vec(b.translation());
+            let volume = piece.group.count() as f32 * cell * cell * cell;
+            let size = volume.cbrt();
+            let dv = (vel - (piece.last_vel + grav_dv)).length();
+            if dv > 4.2 {
+                let score = dv * size.sqrt();
+                rumble_energy += score;
+                weighted_center += pos * score;
+                center_weight += score;
+                if piece.hit_cooldown == 0 {
+                    let intensity = ((dv - 3.5) / 34.).clamp(0.12, 1.);
+                    if let Some(slot) = top_hits
+                        .iter_mut()
+                        .min_by(|a, b| a.0.total_cmp(&b.0))
+                        .filter(|slot| score > slot.0)
+                    {
+                        *slot = (score, pos, intensity, size);
+                    }
+                    if dv > 9.5 && size >= 1.4 && ground_dust.is_none_or(|(best, ..)| score > best)
+                    {
+                        ground_dust = Some((score, pos, size, intensity));
+                    }
+                    piece.hit_cooldown = 7;
+                }
+                // Heavy falling slabs slamming into an anchored structure can
+                // crush lower floors or topple neighboring buildings.
+                if self.crush_cooldown == 0
+                    && piece.crush_cooldown == 0
+                    && volume >= 24.
+                    && dv >= 11.5
+                    && pos.y > half.y + 1.6
+                    && piece.last_vel.length_squared() > 144.
+                {
+                    let energy = volume * dv;
+                    if crush_candidate.is_none_or(|(best, ..)| energy > best) {
+                        crush_candidate =
+                            Some((energy, i, pos, piece.last_vel, half.length(), size));
+                    }
+                }
+            }
+            if vel.y < -7. && pos.y > half.y + 0.6 {
+                let fall = (-vel.y - 7.) * size;
+                falling_energy += fall;
+                weighted_center += pos * (fall * 0.5);
+                center_weight += fall * 0.5;
+            }
+            let current = vel.y;
+            let split_dv = if piece.group.material == 5 { 8.5 } else { 12. };
+            let hard_impact = (piece.last_vel.y < -12. && current - piece.last_vel.y > 5.)
+                || (dv > split_dv && piece.last_vel.length() > 12.);
+            if piece.splits_left > 0
                 && n < room
-                && piece.last_vertical < -12.
-                && current - piece.last_vertical > 5.
-                && piece.group.size.max_element() as f32 * cell >= 3.
-                && piece.group.count() as f32 * cell.powi(3) >= 4.
+                && hard_impact
+                && piece.group.size.max_element() as f32 * cell >= 2.5
+                && volume >= 3.5
             {
                 queue[n] = i;
                 n += 1;
             }
-            piece.last_vertical = current;
+            piece.last_vel = vel;
         }
+        self.drain_carried_landings(
+            &mut top_hits,
+            &mut ground_dust,
+            &mut rumble_energy,
+            &mut falling_energy,
+            &mut weighted_center,
+            &mut center_weight,
+        );
+        if let Some((_, pos, size, intensity)) = ground_dust {
+            self.emit_ground_cloud(pos, size, intensity);
+        }
+        for (score, pos, intensity, size) in top_hits {
+            if score > 0. {
+                self.push_sound(SoundEvent {
+                    position: pos,
+                    kind: SoundKind::BlockHit {
+                        intensity,
+                        size,
+                        tabletop: false,
+                    },
+                });
+            }
+        }
+        let mut best_flight = 0.0_f32;
+        let mut flight_pos = Vec3::ZERO;
+        let mut ball_hits = Vec::new();
+        for ball in &mut self.balls {
+            let b = &self.bodies[ball.handle];
+            let vel = game_vec(b.linvel());
+            let pos = game_vec(b.translation());
+            let dv = (vel - (ball.last_vel + grav_dv)).length();
+            if ball.age > 1 && dv > 7. {
+                ball_hits.push(SoundEvent {
+                    position: pos,
+                    kind: SoundKind::BallHit {
+                        intensity: ((dv - 5.) / 45.).clamp(0.15, 1.),
+                        radius: ball.radius,
+                    },
+                });
+            }
+            let speed = vel.length();
+            if !ball.spent && speed > 45. && pos.y > ball.radius + 0.5 {
+                let norm = ((speed - 45.) / BASE_SPEED).clamp(0., 1.);
+                if norm > best_flight {
+                    best_flight = norm;
+                    flight_pos = pos;
+                }
+            }
+            ball.last_vel = vel;
+        }
+        for hit in ball_hits {
+            self.push_sound(hit);
+        }
+        self.motion = MotionAudio {
+            falling: 1. - (-falling_energy / 380.).exp(),
+            rumble: 1. - (-rumble_energy / 160.).exp(),
+            center: if center_weight > 0. {
+                weighted_center / center_weight
+            } else {
+                Vec3::ZERO
+            },
+            flight: best_flight,
+            flight_pos,
+        };
         for index in queue[..n].iter().rev() {
             self.split_piece(*index);
         }
+        if let Some((_, idx, pos, prev_vel, reach, size)) = crush_candidate {
+            // Confirm the slab actually struck anchored masonry rather than only
+            // another loose rubble piece, then fracture the contact zone.
+            let dir = prev_vel.normalize_or_zero();
+            if let Some(hit) = self.contact(pos, pos + dir * (reach + 1.4), (size * 0.45).max(0.6))
+            {
+                let crush_r =
+                    (size * 0.65 * (prev_vel.length() / 26.).clamp(0.65, 1.4)).clamp(1.3, 5.2);
+                let (broken_cells, dropped_cells, dropped_center) =
+                    self.break_at(hit, crush_r, prev_vel * 0.35);
+                if broken_cells > 0 {
+                    self.crush_cooldown = 5;
+                    if let Some(piece) = self.rubble.get_mut(idx) {
+                        piece.crush_cooldown = 20;
+                    }
+                    let intensity = (0.45 + (broken_cells as f32).ln_1p() * 0.08).clamp(0.35, 1.3);
+                    self.emit_crater_dust(hit, -dir, crush_r, 3);
+                    self.push_sound(SoundEvent {
+                        position: hit,
+                        kind: SoundKind::Impact {
+                            intensity,
+                            broken: broken_cells,
+                            burst: Burst::Off,
+                        },
+                    });
+                    if dropped_cells >= 24 {
+                        self.push_sound(SoundEvent {
+                            position: dropped_center,
+                            kind: SoundKind::Collapse {
+                                cells: dropped_cells,
+                                height: dropped_center.y,
+                            },
+                        });
+                    }
+                }
+            }
+        }
     }
 
-    fn break_at(&mut self, center: Vec3, radius: f32, impulse: Vec3) -> bool {
+    fn drain_carried_landings(
+        &mut self,
+        top_hits: &mut [(f32, Vec3, f32, f32); 4],
+        ground_dust: &mut Option<(f32, Vec3, f32, f32)>,
+        rumble_energy: &mut f32,
+        falling_energy: &mut f32,
+        weighted_center: &mut Vec3,
+        center_weight: &mut f32,
+    ) {
+        let now = self.stats.ticks;
+        let mut i = 0;
+        while i < self.carried_landings.len() {
+            let (tick, pos, size, intensity) = self.carried_landings[i];
+            if tick <= now {
+                self.carried_landings.swap_remove(i);
+                let score = intensity * 26. * size.sqrt();
+                *rumble_energy += score;
+                *weighted_center += pos * score;
+                *center_weight += score;
+                if let Some(slot) = top_hits
+                    .iter_mut()
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .filter(|slot| score > slot.0)
+                {
+                    *slot = (score, pos, intensity, size);
+                }
+                if size >= 1.5 && ground_dust.is_none_or(|(best, ..)| score > best) {
+                    *ground_dust = Some((score, pos, size, intensity));
+                }
+            } else {
+                *falling_energy += size * 3.5;
+                *weighted_center += pos * (size * 1.5);
+                *center_weight += size * 1.5;
+                i += 1;
+            }
+        }
+    }
+
+    fn break_at(&mut self, center: Vec3, radius: f32, impulse: Vec3) -> (usize, usize, Vec3) {
         let cell = self.detail.cell_size();
         let cut = self.grid.fracture(center / cell, radius / cell);
         if cut.hit.is_empty() {
-            return false;
+            return (0, 0, Vec3::ZERO);
         }
         for group in cut.changed {
             self.rebuild_anchored(group);
@@ -524,21 +852,35 @@ impl Sandbox {
             pending.select_nth_unstable_by_key(slots, |(b, _)| std::cmp::Reverse(b.count()));
         }
         let lean = cut.lean.clamp_length_max(1.);
+        let pivot = cut.pivot.map(|p| (self.grid.origin + p) * cell);
+        let mut broken_cells = 0;
+        let mut dropped_cells = 0;
+        let mut dropped_sum = Vec3::ZERO;
         for (i, (b, direct)) in pending.into_iter().enumerate() {
+            let n = b.count();
             if direct {
-                self.stats.broken += b.count();
+                self.stats.broken += n;
+                broken_cells += n;
             } else {
-                self.stats.unsupported += b.count();
+                self.stats.unsupported += n;
+                dropped_cells += n;
+                dropped_sum += b.center(self.grid.origin) * (cell * n as f32);
             }
             self.release(
                 b,
                 center,
                 if direct { impulse } else { lean },
+                pivot,
                 direct,
                 i < slots,
             );
         }
-        true
+        let dropped_center = if dropped_cells > 0 {
+            dropped_sum / dropped_cells as f32
+        } else {
+            center
+        };
+        (broken_cells, dropped_cells, dropped_center)
     }
 
     fn impacts(&mut self) {
@@ -582,16 +924,65 @@ impl Sandbox {
                 let impulse = direction * (18. * response);
                 // One bounded tile edit. The style never adds force to the
                 // game collision or starts another chain of edits.
-                let broken = self.break_at(center, radius + burst.stamp(), impulse);
+                let (broken_cells, dropped_cells, dropped_center) =
+                    self.break_at(center, radius + burst.stamp(), impulse);
+                if broken_cells > 0 {
+                    let intensity =
+                        (response * 0.62 + (broken_cells as f32).ln_1p() * 0.08).clamp(0.25, 1.5);
+                    let puffs = (3 + (radius * 0.45) as u32).clamp(3, 6);
+                    self.emit_crater_dust(hit, -direction, radius, puffs);
+                    self.push_sound(SoundEvent {
+                        position: hit,
+                        kind: SoundKind::Impact {
+                            intensity,
+                            broken: broken_cells,
+                            burst,
+                        },
+                    });
+                }
+                if dropped_cells >= 24 {
+                    self.emit_crater_dust(dropped_center, Vec3::Y, (radius * 1.4).min(12.), 4);
+                    self.push_sound(SoundEvent {
+                        position: dropped_center,
+                        kind: SoundKind::Collapse {
+                            cells: dropped_cells,
+                            height: dropped_center.y,
+                        },
+                    });
+                }
                 if burst != Burst::Off {
                     self.pop(hit, burst);
                     popped.push(i);
-                } else if broken {
+                } else if broken_cells > 0 {
+                    // Momentum-based penetration: heavy, fast spheres punch
+                    // through thin facades and columns while losing energy to
+                    // the masonry mass they displace.
+                    let cell = self.detail.cell_size();
+                    let displaced = broken_cells as f32 * cell * cell * cell;
+                    let ball_mass = BASE_MASS * weight;
+                    let drag = (displaced * 1.45) / (ball_mass + displaced * 1.45);
+                    let keep = (1. - drag).clamp(0.18, 0.84);
+                    let cost = (displaced / 85.).max(0.55);
+                    self.balls[i].energy -= cost;
+                    self.balls[i].hits += 1;
+                    let spent = self.balls[i].energy <= 0.
+                        || self.balls[i].hits >= 5
+                        || velocity.length() * keep < 48.;
+                    let after = if spent {
+                        direction * (velocity.length() * keep).clamp(24. * response, 55. * response)
+                    } else {
+                        velocity * keep
+                    };
                     let body = &mut self.bodies[handle];
-                    body.set_translation(na_vec(hit), true);
-                    body.set_linvel(na_vec(direction * (34. * response)), true);
-                    body.set_linear_damping(0.38);
-                    self.balls[i].spent = true;
+                    if spent {
+                        body.set_translation(na_vec(hit), true);
+                        body.set_linear_damping(0.38);
+                    } else {
+                        body.set_translation(na_vec(hit + direction * (r * 0.25)), true);
+                    }
+                    body.set_linvel(na_vec(after), true);
+                    self.balls[i].last_vel = after;
+                    self.balls[i].spent = spent;
                 }
             }
         }
@@ -604,6 +995,50 @@ impl Sandbox {
     pub fn advance(&mut self) {
         self.stats.ticks += 1;
         if self.balls.is_empty() && self.stats.active == 0 {
+            if self.carried_landings.is_empty() {
+                self.motion = MotionAudio::default();
+            } else {
+                let mut top_hits = [(0., Vec3::ZERO, 0., 0.); 4];
+                let mut ground_dust: Option<(f32, Vec3, f32, f32)> = None;
+                let mut rumble_energy = 0.0_f32;
+                let mut falling_energy = 0.0_f32;
+                let mut weighted_center = Vec3::ZERO;
+                let mut center_weight = 0.0_f32;
+                self.drain_carried_landings(
+                    &mut top_hits,
+                    &mut ground_dust,
+                    &mut rumble_energy,
+                    &mut falling_energy,
+                    &mut weighted_center,
+                    &mut center_weight,
+                );
+                if let Some((_, pos, size, intensity)) = ground_dust {
+                    self.emit_ground_cloud(pos, size, intensity);
+                }
+                for (score, pos, intensity, size) in top_hits {
+                    if score > 0. {
+                        self.push_sound(SoundEvent {
+                            position: pos,
+                            kind: SoundKind::BlockHit {
+                                intensity,
+                                size,
+                                tabletop: false,
+                            },
+                        });
+                    }
+                }
+                self.motion = MotionAudio {
+                    falling: 1. - (-falling_energy / 380.).exp(),
+                    rumble: 1. - (-rumble_energy / 160.).exp(),
+                    center: if center_weight > 0. {
+                        weighted_center / center_weight
+                    } else {
+                        Vec3::ZERO
+                    },
+                    flight: 0.,
+                    flight_pos: Vec3::ZERO,
+                };
+            }
             return;
         }
         workers::run(|| self.step_active());
@@ -774,7 +1209,7 @@ mod tests {
         let position = Isometry::new(Vector::new(4., 8., 7.), Vector::new(0.2, 0.3, 0.4));
         let velocity = Vector::new(1., 2., 3.);
         let angular = Vector::new(0., 1., 0.);
-        game.insert_piece(block, position, velocity, angular, true);
+        game.insert_piece(block, position, velocity, angular, 2);
         game.split_piece(0);
         let mut center = Vector::zeros();
         let mut total = Vector::zeros();
@@ -791,6 +1226,45 @@ mod tests {
         assert_eq!(count, block.count());
         assert!((center / mass - position.translation.vector).norm() < 0.001);
         assert!((total / mass - velocity).norm() < 0.001);
+    }
+
+    #[test]
+    fn fast_debris_does_not_cross_a_surface_thinner_than_a_cell() {
+        // A fixed shelf half a fine cell thick, far from the scene. Each
+        // chip travels farther per tick than both thicknesses combined.
+        // Vary the start height so a lucky tick boundary cannot mask a miss.
+        let mut game = Sandbox::with_detail(Scene::Wall, Detail::Fine);
+        let (x, top) = (400., 20.);
+        game.colliders.insert(
+            ColliderBuilder::cuboid(12., 0.125, 12.).translation(Vector::new(x, top - 0.125, 0.)),
+        );
+        let chip = BlockBox {
+            min: glam::IVec3::ZERO,
+            size: glam::IVec3::ONE,
+            material: 1,
+        };
+        for i in 0..16 {
+            let p = Vector::new(
+                x + (i % 4) as f32 * 4. - 6.,
+                28. + i as f32 * 0.037,
+                (i / 4) as f32 * 4. - 6.,
+            );
+            game.insert_piece(
+                chip,
+                Isometry::translation(p.x, p.y, p.z),
+                Vector::new(0., -95., 0.),
+                Vector::zeros(),
+                0,
+            );
+        }
+        game.refresh_counts();
+        for _ in 0..90 {
+            game.advance();
+        }
+        for r in &game.rubble {
+            let y = game.bodies[r.handle].translation().y;
+            assert!(y > top, "chip crossed the shelf: y={y}");
+        }
     }
 
     #[test]
@@ -940,6 +1414,125 @@ mod tests {
             game.advance();
         }
         assert_eq!(game.stats.bodies, 0);
+        game.validate();
+    }
+
+    #[test]
+    fn launch_impact_collapse_falling_and_rubble_emit_sound_cues() {
+        let mut game = Sandbox::new(Scene::Balance);
+        game.example_with_burst(Burst::Two);
+        let mut saw_launch = false;
+        let mut saw_impact = false;
+        let mut saw_burst = false;
+        let mut saw_collapse = false;
+        let mut saw_block = false;
+        let mut peak_falling = 0.0_f32;
+        let mut peak_rumble = 0.0_f32;
+        for e in game.take_sounds() {
+            if matches!(e.kind, SoundKind::Launch { .. }) {
+                saw_launch = true;
+            }
+        }
+        for _ in 0..220 {
+            game.advance();
+            let motion = game.motion_audio();
+            peak_falling = peak_falling.max(motion.falling);
+            peak_rumble = peak_rumble.max(motion.rumble);
+            for e in game.take_sounds() {
+                match e.kind {
+                    SoundKind::Impact { .. } => saw_impact = true,
+                    SoundKind::BurstPop { burst: Burst::Two } => saw_burst = true,
+                    SoundKind::Collapse { .. } => saw_collapse = true,
+                    SoundKind::BlockHit {
+                        tabletop: false, ..
+                    } => saw_block = true,
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_launch, "missing launch sound");
+        assert!(saw_impact, "missing fracture impact sound");
+        assert!(saw_burst, "missing burst pop sound");
+        assert!(saw_collapse, "missing structural collapse sound");
+        assert!(saw_block, "missing rubble block impact sound");
+        assert!(peak_falling > 0.1, "falling bed never rose: {peak_falling}");
+        assert!(peak_rumble > 0.1, "rumble bed never rose: {peak_rumble}");
+    }
+
+    #[test]
+    fn undrained_sound_queue_stays_bounded() {
+        let mut game = Sandbox::new(Scene::Balance);
+        game.example_launch();
+        for _ in 0..240 {
+            game.advance();
+        }
+        assert!(game.sounds.len() <= 64);
+    }
+
+    #[test]
+    fn heavy_fast_cannonball_penetrates_multiple_columns_and_emits_dust_plumes() {
+        let mut game = Sandbox::new(Scene::Atrium);
+        let heavy = Sphere {
+            radius: 3.2,
+            speed: 2.0,
+            weight: 4.0,
+        };
+        let light = Sphere {
+            radius: 3.2,
+            speed: 0.45,
+            weight: 0.4,
+        };
+        let mut game_light = Sandbox::new(Scene::Atrium);
+        let start = vec3(-6.5, 5., game.dimensions().z * 0.5 + 14.);
+        game.from_view(start, -Vec3::Z, heavy);
+        game_light.from_view(start, -Vec3::Z, light);
+        for _ in 0..90 {
+            game.advance();
+            game_light.advance();
+        }
+        assert!(
+            game.stats.broken > game_light.stats.broken * 2,
+            "heavy shot did not penetrate farther: heavy={} light={}",
+            game.stats.broken,
+            game_light.stats.broken
+        );
+        let mut plume_count = 0;
+        game.for_plumes(game.stats.ticks, 0., |_, r, t, _, _| {
+            assert!(r > 0. && (0. ..=1.).contains(&t));
+            plume_count += 1;
+        });
+        assert!(plume_count > 0, "expected active concrete dust plumes");
+        game.validate();
+    }
+
+    #[test]
+    fn heavy_falling_slab_crushes_anchored_blocks_on_impact() {
+        let mut game = Sandbox::new(Scene::Wall);
+        let before = game.stats.broken;
+        // Drop a heavy 6x4x6 masonry slab from high above directly onto the wall top.
+        let slab = BlockBox {
+            min: glam::IVec3::ZERO,
+            size: glam::ivec3(6, 4, 6),
+            material: 1,
+        };
+        game.insert_piece(
+            slab,
+            Isometry::translation(0., 52., 0.),
+            Vector::new(0., -36., 0.),
+            Vector::zeros(),
+            2,
+        );
+        game.rubble[0].crush_cooldown = 0;
+        game.stats.total += slab.count();
+        game.stats.broken += slab.count();
+        game.refresh_counts();
+        for _ in 0..90 {
+            game.advance();
+        }
+        assert!(
+            game.stats.broken > before + slab.count(),
+            "heavy slab did not crush the wall beneath it"
+        );
         game.validate();
     }
 }

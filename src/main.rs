@@ -1,3 +1,4 @@
+mod audio;
 mod camera;
 mod display;
 mod drawable;
@@ -8,7 +9,7 @@ mod replay;
 mod tabletop;
 mod ui;
 
-use camera::Orbit;
+use camera::{Orbit, Shake};
 use glam::{vec2, Vec2, Vec3};
 use miniquad::*;
 use physics_destruction_sim::{
@@ -135,7 +136,9 @@ struct App {
     renderer: Renderer,
     hud: Hud,
     camera: Orbit,
+    shake: Shake,
     game: Sandbox,
+    audio: audio::Audio,
     reel: Reel,
     watch: Option<Playback>,
     lab: Option<Box<tabletop::Lab>>,
@@ -213,19 +216,35 @@ impl App {
         if opt.demo {
             reel.begin(&game, None);
             game.example_with_burst(opt.burst);
+            reel.record_sounds(game.stats.ticks, &game.take_sounds());
             for _ in 0..opt.ticks {
                 game.advance();
                 reel.record(&game, false);
+                reel.record_sounds(game.stats.ticks, &game.take_sounds());
             }
             game.validate();
         }
+        let audio = if opt.screenshot.is_some() {
+            audio::Audio::silent()
+        } else {
+            audio::Audio::new()
+        };
+        audio.sync(
+            &camera,
+            game.dimensions().length(),
+            SPEEDS[0],
+            physics_destruction_sim::sim::MotionAudio::default(),
+            false,
+        );
         let now = Instant::now();
         Self {
             ctx,
             renderer,
             hud,
             camera,
+            shake: Shake::default(),
             game,
+            audio,
             reel,
             watch: None,
             lab: None,
@@ -284,7 +303,13 @@ impl App {
                 size,
                 self.mouse,
                 target,
-                lab.status(self.hidden, self.help, &self.camera, size),
+                lab.status(
+                    self.hidden,
+                    self.help,
+                    self.audio.muted(),
+                    &self.camera,
+                    size,
+                ),
             );
             return;
         }
@@ -294,10 +319,15 @@ impl App {
             self.camera = Orbit::frame(&self.game, size);
         }
         let replay = self.watch.as_ref().map(|w| self.reel.sample(w.position));
+        let view_cam = if self.screenshot.is_some() {
+            self.camera
+        } else {
+            self.shake.apply(self.camera)
+        };
         self.renderer.draw(
             self.ctx.as_mut(),
             &self.game,
-            &self.camera,
+            &view_cam,
             render::DrawTime {
                 sample: replay.or_else(|| self.reel.live_sample(self.game.stats)),
                 sub_tick: if self.paused || self.watch.is_some() {
@@ -333,6 +363,7 @@ impl App {
             browsing: self.browsing,
             selection: self.selection,
             hidden: self.hidden,
+            muted: self.audio.muted(),
         };
         self.hud
             .draw(self.ctx.as_mut(), &state, size, self.mouse, target);
@@ -390,12 +421,67 @@ impl App {
         self.mouse = Vec2::splat(-1.);
         self.shift = false;
     }
+    fn react_shake(&mut self, events: &[sim::SoundEvent]) {
+        use sim::SoundKind;
+        let eye = self.camera.eye();
+        let ref_dist = if self.camera.first_person() {
+            55.
+        } else {
+            self.camera
+                .distance
+                .max(self.game.dimensions().length() * 0.65)
+                .clamp(45., 420.)
+        };
+        for event in events {
+            let dist = eye.distance(event.position);
+            let atten = 1. / (1. + (dist / ref_dist).powi(2) * 0.55);
+            match event.kind {
+                SoundKind::Launch {
+                    radius,
+                    speed,
+                    weight,
+                    ..
+                } => {
+                    let kick = ((radius / 5.5) * 0.35 + (weight / 4.) * 0.35 + (speed / 2.) * 0.2)
+                        .clamp(0.18, 0.85);
+                    self.shake.add_recoil(kick);
+                }
+                SoundKind::Impact { intensity, .. } => {
+                    self.shake.add_trauma(0.42 * intensity.min(1.3) * atten);
+                }
+                SoundKind::BurstPop { burst } => {
+                    let lvl = burst as usize as f32;
+                    self.shake.add_trauma((0.28 + 0.18 * lvl) * atten);
+                }
+                SoundKind::Collapse { cells, .. } => {
+                    let scale = ((cells as f32).ln_1p() / 10.).clamp(0.25, 1.);
+                    self.shake.add_trauma(0.38 * scale * atten);
+                }
+                SoundKind::BlockHit {
+                    intensity,
+                    size,
+                    tabletop: false,
+                } if size >= 2.2 && intensity > 0.35 => {
+                    self.shake
+                        .add_trauma(0.08 * intensity * (size / 4.).min(1.5) * atten);
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn simulate(&mut self) {
         self.renderer.remember_blocks(&self.game);
         self.game.advance();
+        let sounds = self.game.take_sounds();
+        self.react_shake(&sounds);
         self.reel.record(&self.game, false);
+        self.reel.record_sounds(self.game.stats.ticks, &sounds);
+        self.audio.play(sounds);
     }
     fn replay(&mut self) {
+        self.audio.silence_beds();
+        self.shake.clear();
         if let Some(watch) = self.watch.take() {
             self.camera = watch.live_camera;
             self.hidden = self.return_hidden;
@@ -509,6 +595,11 @@ impl App {
                     self.scrub();
                     return;
                 }
+                Action::Mute => {
+                    let muted = self.audio.toggle_mute();
+                    self.cue(if muted { "Sound muted" } else { "Sound on" }, 1.4);
+                    return;
+                }
                 Action::Choose(_)
                 | Action::Detail(_)
                 | Action::Change(_)
@@ -554,6 +645,8 @@ impl App {
                 if scene != self.game.scene || self.selection != self.game.detail {
                     let was_flying = self.camera.first_person();
                     self.reel.clear();
+                    self.audio.silence_beds();
+                    self.shake.clear();
                     self.notice = None;
                     self.game = Sandbox::with_detail(scene, self.selection);
                     self.camera = Orbit::frame(&self.game, extent());
@@ -567,6 +660,9 @@ impl App {
             Action::Pause => {
                 self.notice = None;
                 self.paused = !self.paused;
+                if self.paused {
+                    self.audio.silence_beds();
+                }
                 self.renderer.snap_blocks();
                 self.accumulator = 0.;
             }
@@ -580,6 +676,8 @@ impl App {
             Action::Speed => self.speed = (self.speed + 1) % SPEEDS.len(),
             Action::Reset => {
                 self.reel.clear();
+                self.audio.silence_beds();
+                self.shake.clear();
                 self.notice = None;
                 self.game = Sandbox::with_detail(self.game.scene, self.game.detail);
                 // A reset can rebuild blocks around a camera that flew
@@ -606,6 +704,10 @@ impl App {
                 self.help = !self.help;
                 self.drag = Drag::Idle;
             }
+            Action::Mute => {
+                let muted = self.audio.toggle_mute();
+                self.cue(if muted { "Sound muted" } else { "Sound on" }, 1.4);
+            }
             Action::View | Action::None => {}
         }
     }
@@ -624,6 +726,10 @@ impl App {
         let eye = self.camera.eye();
         self.game
             .from_view_with_burst(eye, direction, self.sphere, self.burst);
+        let sounds = self.game.take_sounds();
+        self.react_shake(&sounds);
+        self.reel.record_sounds(self.game.stats.ticks, &sounds);
+        self.audio.play(sounds);
     }
 
     fn handle_drag(&mut self, delta: Vec2) {
@@ -721,6 +827,7 @@ impl EventHandler for App {
             self.frames = 0;
         }
         if suspended {
+            self.audio.silence_beds();
             // Nonblocking backends continue delivering frames without a
             // drawable. Yield the thread instead of busy-spinning offscreen.
             std::thread::sleep(Duration::from_millis(12));
@@ -729,6 +836,7 @@ impl EventHandler for App {
         let dt = now.duration_since(self.previous).as_secs_f32().min(0.1);
         self.previous = now;
         if self.help || self.browsing.is_some() || self.screenshot.is_some() {
+            self.audio.silence_beds();
             return;
         }
         if self.captured && !focus::foreground() {
@@ -752,15 +860,57 @@ impl EventHandler for App {
                 .rotate(vec2(left - right, up - down) * dt * 160.);
         }
         if let Some(lab) = &mut self.lab {
-            lab.update(dt);
+            self.shake.clear();
+            self.audio.sync(
+                &self.camera,
+                lab.world.arrangement.dimensions().length(),
+                lab.speed_scale(),
+                physics_destruction_sim::sim::MotionAudio::default(),
+                false,
+            );
+            lab.update(dt, &self.audio);
         } else if let Some(w) = &mut self.watch {
+            let before = w.position;
             w.advance(dt, &self.reel);
+            let rate = SPEEDS[w.speed];
+            self.shake.tick(dt, if w.paused { 0. } else { rate });
+            self.audio.sync(
+                &self.camera,
+                self.game.dimensions().length(),
+                rate,
+                self.reel.motion_at(w.position),
+                !w.paused,
+            );
+            if w.position > before {
+                let events: Vec<_> = self.reel.sounds_between(before, w.position).collect();
+                self.react_shake(&events);
+                self.audio.play(events);
+            }
         } else if !self.paused {
-            let due = self.accumulator + dt * SPEEDS[self.speed];
+            let span = self.game.dimensions().length();
+            let rate = SPEEDS[self.speed];
+            self.shake.tick(dt, rate);
+            let motion = self.game.motion_audio();
+            if motion.rumble > 0.25 {
+                self.shake.add_trauma(motion.rumble * dt * 0.55);
+            }
+            self.audio.sync(&self.camera, span, rate, motion, true);
+            let due = self.accumulator + dt * rate;
             self.accumulator = pace(due, dt, now.elapsed(), || {
                 self.simulate();
                 now.elapsed()
             });
+            self.audio
+                .sync(&self.camera, span, rate, self.game.motion_audio(), true);
+        } else {
+            self.shake.tick(dt, 0.);
+            self.audio.sync(
+                &self.camera,
+                self.game.dimensions().length(),
+                SPEEDS[self.speed],
+                physics_destruction_sim::sim::MotionAudio::default(),
+                false,
+            );
         }
     }
 
@@ -1063,6 +1213,7 @@ impl EventHandler for App {
             }
             F => self.action(Action::Frame),
             H => self.hidden = !self.hidden,
+            U if !mods.ctrl && !mods.alt && !mods.logo => self.action(Action::Mute),
             _ => {}
         }
     }

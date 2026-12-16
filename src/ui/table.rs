@@ -12,6 +12,7 @@ pub struct TableStatus {
     pub speed: usize,
     pub hidden: bool,
     pub help: bool,
+    pub muted: bool,
 }
 
 fn timeline(width: f32) -> (f32, f32) {
@@ -43,12 +44,13 @@ impl Hud {
             self.back("Sandbox", Action::Lab, p);
             self.paint.text("Gravity", 172., 31.5, 17., true, ACCENT);
             self.help_button(w, p);
-            self.button([w - 138., 12., 80., 40.], Action::Frame, p);
+            self.mute_button(w, s.muted, p);
+            self.button([w - 178., 12., 80., 40.], Action::Frame, p);
             self.paint
-                .centered("Fit view", w - 98., 31.5, 14., true, PAPER);
+                .centered("Fit view", w - 138., 31.5, 14., true, PAPER);
             self.player(
                 w,
-                (246., w - 148.),
+                (246., w - 188.),
                 p,
                 Player {
                     paused: s.paused,
@@ -206,7 +208,7 @@ impl Hud {
                 ("Rewind / slow motion", "R / T"),
                 ("Orbit / pan", "Drag / Shift + drag"),
                 ("Zoom / fit view", "Scroll / F"),
-                ("Hide controls", "H"),
+                ("Hide controls / mute sound", "H / U"),
                 ("Return to sandbox", "G or Esc"),
             ]
             .into_iter()

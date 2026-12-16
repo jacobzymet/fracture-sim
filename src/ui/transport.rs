@@ -107,6 +107,8 @@ impl Hud {
             }
             Action::Choose(_) => Some("Page Up   ·   Previous scene"),
             Action::Help => Some("?   ·   Keyboard and mouse controls"),
+            Action::Mute if s.muted => Some("U   ·   Unmute sound"),
+            Action::Mute => Some("U   ·   Mute sound"),
             Action::Pause if s.paused => Some("Space   ·   Play"),
             Action::Pause => Some("Space   ·   Pause"),
             Action::Frame => Some("F   ·   Fit the whole scene"),
@@ -226,9 +228,9 @@ impl Hud {
             ("Resume mouse look", "Click in view"),
             ("Frame the scene", "F"),
             if watching {
-                ("Hide the interface", "H")
+                ("Hide interface / mute sound", "H / U")
             } else {
-                ("Collapse tray / hide interface", "C / H")
+                ("Tray / hide UI / mute sound", "C / H / U")
             },
             ("Show / close controls", "? or F1"),
         ];

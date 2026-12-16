@@ -125,6 +125,8 @@ jobs:
       - name: Compile and link desktop GLSL
         run: |
           glslangValidator -l src/shaders/block.vert src/shaders/block.frag
+          glslangValidator -l src/shaders/sky.vert src/shaders/sky.frag
+          glslangValidator -l src/shaders/dust.vert src/shaders/dust.frag
           glslangValidator -l src/shaders/ui.vert src/shaders/ui.frag
       - name: Draw and validate a frame through the real app
         env:

@@ -1,7 +1,7 @@
 //! A self-contained tabletop. All tiles are independent dynamic bodies.
 //! Only the floor and the two chute assemblies are fixed. Once the arrangement is
 //! released, support, transfer of motion and rest come from contacts alone.
-use super::{game_vec, loose_block, na_vec, DT};
+use super::{game_vec, loose_block, na_vec, SoundEvent, SoundKind, DT};
 use glam::{vec3, Quat, Vec3};
 use rapier3d::prelude::*;
 use std::f32::consts::{FRAC_PI_2, TAU};
@@ -67,6 +67,9 @@ struct Tile {
 struct Body {
     handle: RigidBodyHandle,
     local_com: Vec3,
+    last_vel: Vec3,
+    size: f32,
+    cooldown: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -95,6 +98,7 @@ pub struct Table {
     actors: Vec<Body>,
     fixtures: Vec<(Pose, Vec3, usize)>,
     poses: Vec<Pose>,
+    sounds: Vec<(usize, SoundEvent)>,
     frames: usize,
     cursor: usize,
     stopped: bool,
@@ -126,6 +130,7 @@ impl Table {
             actors: vec![],
             fixtures: vec![],
             poses: vec![],
+            sounds: vec![],
             frames: 0,
             cursor: 0,
             stopped: false,
@@ -173,6 +178,9 @@ impl Table {
             self.actors.push(Body {
                 handle: h,
                 local_com: Vec3::ZERO,
+                last_vel: Vec3::ZERO,
+                size: (size.x * size.y * size.z).cbrt(),
+                cooldown: 0,
             });
             self.tiles.push(Tile {
                 size,
@@ -276,6 +284,9 @@ impl Table {
             self.actors.push(Body {
                 handle: h,
                 local_com: game_vec(&body.local_center_of_mass().coords),
+                last_vel: Vec3::ZERO,
+                size: 3.2,
+                cooldown: 0,
             });
         }
     }
@@ -438,6 +449,9 @@ impl Table {
             self.actors.push(Body {
                 handle: body,
                 local_com: Vec3::ZERO,
+                last_vel: Vec3::ZERO,
+                size: Self::CUBE,
+                cooldown: 0,
             });
             self.tiles.push(Tile {
                 size,
@@ -500,6 +514,48 @@ impl Table {
                 &(),
                 &(),
             );
+        }
+        let tick = self.frames;
+        let grav_dv = vec3(0., -gravity * DT, 0.);
+        let mut top: [(f32, Vec3, f32, f32); 3] = [(0., Vec3::ZERO, 0., 0.); 3];
+        for actor in &mut self.actors {
+            let b = &self.bodies[actor.handle];
+            if b.is_sleeping() {
+                actor.last_vel = Vec3::ZERO;
+                actor.cooldown = 0;
+                continue;
+            }
+            actor.cooldown = actor.cooldown.saturating_sub(1);
+            let vel = game_vec(b.linvel());
+            let dv = (vel - (actor.last_vel + grav_dv)).length();
+            if dv > 2.2 && actor.cooldown == 0 {
+                let intensity = ((dv - 1.8) / 22.).clamp(0.14, 1.);
+                let score = dv * actor.size.sqrt();
+                if let Some(slot) = top
+                    .iter_mut()
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .filter(|slot| score > slot.0)
+                {
+                    *slot = (score, game_vec(b.translation()), intensity, actor.size);
+                }
+                actor.cooldown = 5;
+            }
+            actor.last_vel = vel;
+        }
+        for (score, position, intensity, size) in top {
+            if score > 0. {
+                self.sounds.push((
+                    tick,
+                    SoundEvent {
+                        position,
+                        kind: SoundKind::BlockHit {
+                            intensity,
+                            size,
+                            tabletop: true,
+                        },
+                    },
+                ));
+            }
         }
     }
 
@@ -570,6 +626,14 @@ impl Table {
                 a.center.lerp(b.center, phase)
                     + a.rotation().lerp(b.rotation(), phase) * actor.local_com
             })
+    }
+
+    pub fn sounds_at(&self, tick: usize) -> impl Iterator<Item = SoundEvent> + '_ {
+        let start = self.sounds.partition_point(|(t, _)| *t < tick);
+        self.sounds[start..]
+            .iter()
+            .take_while(move |(t, _)| *t == tick)
+            .map(|(_, e)| *e)
     }
 
     pub fn recorded_bytes(&self) -> usize {
@@ -798,5 +862,26 @@ mod tests {
         assert_eq!(t.last(), 45);
         t.seek(usize::MAX);
         assert_eq!(t.tick(), 45);
+    }
+
+    #[test]
+    fn tabletop_records_replayable_tile_impacts() {
+        let mut t = Table::new(Arrangement::Drop);
+        let mut first_pass = 0;
+        for _ in 0..200 {
+            t.advance();
+            first_pass += t.sounds_at(t.tick()).count();
+        }
+        assert!(first_pass > 0, "expected bounce sounds during Drop");
+        t.seek(0);
+        let mut replay_pass = 0;
+        for _ in 0..200 {
+            t.advance();
+            for s in t.sounds_at(t.tick()) {
+                assert!(matches!(s.kind, SoundKind::BlockHit { tabletop: true, .. }));
+                replay_pass += 1;
+            }
+        }
+        assert_eq!(replay_pass, first_pass);
     }
 }

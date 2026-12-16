@@ -269,7 +269,11 @@ fn tower(g: &mut Grid, [cx, cz]: [i32; 2], [bays, depth]: [i32; 2], levels: i32,
 fn skybridges() -> Grid {
     let mut g = Grid::new(ivec3(143, 236, 40), 35);
     // The galleries do not make these two towers a single balancing unit.
-    g.sections = 2;
+    let half = g.dim.x as usize / 2;
+    g.zones = vec![
+        [0, half, 0, g.dim.z as usize],
+        [half, g.dim.x as usize, 0, g.dim.z as usize],
+    ];
     tower(&mut g, [24, 20], [5, 4], 29, Facade::Bands);
     tower(&mut g, [118, 20], [5, 4], 24, Facade::Fins);
     // Two open galleries, each consisting of a floor, a roof and posts.
@@ -310,6 +314,12 @@ fn skyline() -> Grid {
         let depth = stacks.iter().map(|v| v[1] + v[3]).max().unwrap();
         let height = stacks.iter().map(|v| v[4]).max().unwrap();
         let mut lot = Grid::new(ivec3(width, height, depth), g.span);
+        // Each tower in a lot balances independently so an intact neighbor
+        // cannot hold up a hollowed-out adjacent spire.
+        lot.zones = stacks
+            .iter()
+            .map(|&[x, z, w, d, ..]| [x as usize, (x + w) as usize, z as usize, (z + d) as usize])
+            .collect();
         for &[x, z, w, d, h, tone, form] in stacks {
             let inset = if w > 24 { 4 } else { 1 };
             let cap = if form == 0 { h / 7 } else { h / 10 };

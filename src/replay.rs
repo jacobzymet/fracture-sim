@@ -6,7 +6,7 @@ use crate::{
     render::{fixed_instances, moving_instances, Instance},
 };
 use glam::Vec3;
-use physics_destruction_sim::sim::{Sandbox, Stats, DT};
+use physics_destruction_sim::sim::{MotionAudio, Sandbox, SoundEvent, Stats, DT};
 use std::{mem::size_of, rc::Rc};
 
 const STRIDE: u64 = 3;
@@ -59,6 +59,8 @@ impl<'a> Sample<'a> {
 
 pub struct Reel {
     frames: Vec<Frame>,
+    motions: Vec<MotionAudio>,
+    sounds: Vec<(f32, SoundEvent)>,
     bytes: usize,
     stopped: bool,
 }
@@ -67,6 +69,8 @@ impl Default for Reel {
     fn default() -> Self {
         Self {
             frames: Vec::with_capacity(LIMIT),
+            motions: Vec::with_capacity(LIMIT),
+            sounds: Vec::new(),
             bytes: Self::RESERVED,
             stopped: true,
         }
@@ -79,6 +83,8 @@ impl Reel {
     const RESERVED: usize = LIMIT * (size_of::<Frame>() + 128);
     pub fn clear(&mut self) {
         self.frames.clear();
+        self.motions.clear();
+        self.sounds.clear();
         self.bytes = Self::RESERVED;
         self.stopped = true;
     }
@@ -140,12 +146,53 @@ impl Reel {
         moving_instances(game, &mut pieces, &mut balls);
         debug_assert_eq!(pieces.len() + balls.len(), game.stats.bodies);
         self.bytes += added;
+        self.motions.push(game.motion_audio());
         self.frames.push(Frame {
             stats: game.stats,
             fixed,
             pieces: pieces.into_boxed_slice(),
             balls: balls.into_boxed_slice(),
         });
+    }
+
+    pub fn record_sounds(&mut self, tick: u64, events: &[SoundEvent]) {
+        if self.stopped || events.is_empty() {
+            return;
+        }
+        let Some(first) = self.frames.first() else {
+            return;
+        };
+        let elapsed = tick.saturating_sub(first.stats.ticks);
+        if elapsed > LAST_TICK {
+            return;
+        }
+        let t = elapsed as f32 * DT;
+        for &event in events {
+            if self.sounds.len() >= 2048 {
+                break;
+            }
+            self.sounds.push((t, event));
+        }
+    }
+
+    pub fn sounds_between(&self, from: f32, to: f32) -> impl Iterator<Item = SoundEvent> + '_ {
+        let include_zero = from <= 0. && to > 0.;
+        let start = if include_zero {
+            0
+        } else {
+            self.sounds.partition_point(|(t, _)| *t <= from)
+        };
+        self.sounds[start..]
+            .iter()
+            .take_while(move |(t, _)| *t <= to)
+            .map(|(_, e)| *e)
+    }
+
+    pub fn motion_at(&self, position: f32) -> MotionAudio {
+        if self.motions.is_empty() {
+            return MotionAudio::default();
+        }
+        self.motions[self.index(position)]
     }
     pub fn available(&self) -> bool {
         self.frames.len() > 1
@@ -442,5 +489,34 @@ mod tests {
         reel.record(&game, true);
         assert!(reel.stopped && reel.frames.len() == 1);
         assert_eq!(reel.bytes, MAX_BYTES);
+    }
+
+    #[test]
+    fn replay_records_and_plays_sounds_in_time_order() {
+        let mut game = Sandbox::new(Scene::Wall);
+        let mut reel = Reel::default();
+        reel.begin(&game, None);
+        game.example_launch();
+        reel.record_sounds(game.stats.ticks, &game.take_sounds());
+        for _ in 0..60 {
+            game.advance();
+            reel.record(&game, false);
+            reel.record_sounds(game.stats.ticks, &game.take_sounds());
+        }
+        let mut replayed = Vec::new();
+        let mut t = 0.0_f32;
+        while t < reel.duration() {
+            let next = (t + 0.016).min(reel.duration());
+            replayed.extend(reel.sounds_between(t, next));
+            t = next;
+        }
+        assert!(replayed.iter().any(|e| matches!(
+            e.kind,
+            physics_destruction_sim::sim::SoundKind::Launch { .. }
+        )));
+        assert!(replayed.iter().any(|e| matches!(
+            e.kind,
+            physics_destruction_sim::sim::SoundKind::Impact { .. }
+        )));
     }
 }

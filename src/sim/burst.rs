@@ -50,12 +50,43 @@ impl Sandbox {
             style,
         });
         self.stats.moving_until = self.stats.moving_until.max(self.stats.ticks + LIFE);
+        let lvl = style as usize as f32;
+        self.emit_plume(
+            point,
+            Vec3::Y * (1.5 + lvl),
+            2.2 + lvl * 2.1,
+            18 + style as u32 * 5,
+            PlumeKind::Flash,
+        );
+        for i in 0..(2 + style as u32) {
+            let s = (self.stats.ticks as u32)
+                .wrapping_add(i * 613)
+                .wrapping_add((point.x * 19. + point.z * 37.) as i32 as u32);
+            let dir = vec3(
+                noise(s) - 0.5,
+                noise(s + 1) * 0.6 + 0.25,
+                noise(s + 2) - 0.5,
+            )
+            .normalize_or_zero();
+            self.emit_plume(
+                point + dir * (0.8 * lvl),
+                dir * (3.5 + lvl * 3.2),
+                2.5 + lvl * 1.8,
+                (170. + lvl * 55. + noise(s + 3) * 90.) as u32,
+                PlumeKind::BurstSmoke,
+            );
+        }
+        self.push_sound(SoundEvent {
+            position: point,
+            kind: SoundKind::BurstPop { burst: style },
+        });
     }
 
     pub(super) fn trim_effects(&mut self) {
         // Launch begins a new recording. Keep the tail of any older accent
         // still visible at that moment, even when time is slowed or paused.
         self.pops.retain(|p| p.start + LIFE > self.stats.ticks);
+        self.trim_plumes();
     }
 
     /// Return brief visual accents at this live or recorded instant. They

@@ -35,7 +35,7 @@ pub struct Grid {
     cells: Vec<u8>,
     lots: Vec<Lot>,
     courses: Vec<balance::Course>,
-    sections: usize,
+    zones: Vec<[usize; 4]>,
     cache: Option<Box<updates::Cache>>,
     // Maximum number of sideways bond transfers on a path to the base.
     span: u8,
@@ -47,6 +47,7 @@ pub struct Fracture {
     pub dropped: Vec<BlockBox>,
     pub(crate) changed: Vec<usize>,
     pub(crate) lean: Vec3,
+    pub(crate) pivot: Option<Vec3>,
 }
 
 // Separate grids are valid only across a permanent gap, never through a
@@ -90,7 +91,11 @@ impl Grid {
     pub(crate) fn refined(self) -> Self {
         let dim = self.dim;
         let mut fine = Self::new(dim * 2, self.span.saturating_mul(2).saturating_add(1));
-        fine.sections = self.sections;
+        fine.zones = self
+            .zones
+            .iter()
+            .map(|&[x0, x1, z0, z1]| [x0 * 2, x1 * 2, z0 * 2, z1 * 2])
+            .collect();
         // Refining a district twice used to expand all the empty streets
         // as well as its individual lots. Refine the occupied subgrids only
         // and mirror their results in their original, stable order.
@@ -155,6 +160,13 @@ impl Grid {
                     || (other.base + other.grid.dim).cmplt(base).any()),
             "lots must be separated by an air gap"
         );
+        if self.lots.is_empty() {
+            self.zones.clear();
+        }
+        let (bx, bz) = (base.x as usize, base.z as usize);
+        for &[x0, x1, z0, z1] in &grid.zones {
+            self.zones.push([x0 + bx, x1 + bx, z0 + bz, z1 + bz]);
+        }
         grid.origin = self.origin + base.as_vec3();
         self.copy_lot(base, &grid);
         let mut lot = Lot {
@@ -226,7 +238,7 @@ impl Grid {
             span,
             lots: Vec::new(),
             courses: Vec::new(),
-            sections: 1,
+            zones: vec![[0, dim.x as usize, 0, dim.z as usize]],
             cache: None,
         }
     }
@@ -449,6 +461,9 @@ impl Grid {
             lot.rebuild();
             out.changed.push(i);
             out.lean += cut.lean;
+            if let Some(p) = cut.pivot {
+                out.pivot = Some(p + lot.base.as_vec3());
+            }
             out.hit.extend(shift(cut.hit, lot.base));
             out.dropped.extend(shift(cut.dropped, lot.base));
         }
@@ -492,13 +507,15 @@ impl Grid {
             return Fracture::default();
         }
         let edge = ((cut.len() as f32 / 108.).cbrt().ceil() as i32).clamp(1, 10);
-        let (dropped, lean) = if let Some(mut cache) = self.cache.take() {
+        let (dropped, lean, pivot) = if let Some(mut cache) = self.cache.take() {
             // Small edits still benefit from the sparse, incremental cache.
             let mut lost = cache.repair(self, &cut);
+            let extra_y = lost.y_range(self);
             let mut extra = Vec::new();
-            let lean = self.release_overhangs(&cut, |i, kind| extra.push((i, kind)));
+            let (lean, pivot) =
+                self.release_overhangs(&cut, extra_y, |i, kind| extra.push((i, kind)));
             if !extra.is_empty() {
-                if self.sections > 1 {
+                if self.zones.len() > 1 {
                     lost.append(cache.repair(self, &extra), self);
                 } else {
                     // No remaining path runs downward through the removed top.
@@ -510,27 +527,39 @@ impl Grid {
             }
             cache.update_mesh(self, &cut, &lost);
             self.cache = Some(cache);
-            (lost.pack(self), lean)
+            (lost.pack(self), lean, pivot)
         } else {
             let mut detached = self.detach_unsupported();
+            let plane = (self.dim.x * self.dim.z) as usize;
+            let mut d_first = usize::MAX;
+            let mut d_last = 0;
+            for (i, &k) in detached.iter().enumerate() {
+                if k != 0 {
+                    let y = i / plane;
+                    d_first = d_first.min(y);
+                    d_last = d_last.max(y);
+                }
+            }
+            let extra_y = (d_first <= d_last).then_some((d_first, d_last));
             let mut released = false;
-            let lean = self.release_overhangs(&cut, |i, kind| {
+            let (lean, pivot) = self.release_overhangs(&cut, extra_y, |i, kind| {
                 detached[i] = kind;
                 released = true;
             });
-            if released && self.sections > 1 {
-                // A gallery crossing sections may have lost an incoming
+            if released && self.zones.len() > 1 {
+                // A gallery crossing zones may have lost an incoming
                 // path. The second mask is disjoint from the first one.
                 for (tile, next) in detached.iter_mut().zip(self.detach_unsupported()) {
                     *tile |= next;
                 }
             }
-            (self.pack_detached(detached), lean)
+            (self.pack_detached(detached), lean, pivot)
         };
         Fracture {
             hit: self.fragments(&cut, edge, true),
             dropped,
             lean,
+            pivot,
             changed: vec![0],
         }
     }

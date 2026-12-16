@@ -15,6 +15,36 @@ use std::io::{BufWriter, Write};
 const SHADOW: u32 = 2048;
 const VERTEX: &str = include_str!("shaders/block.vert");
 const FRAGMENT: &str = include_str!("shaders/block.frag");
+const SKY_VERT: &str = include_str!("shaders/sky.vert");
+const SKY_FRAG: &str = include_str!("shaders/sky.frag");
+const DUST_VERT: &str = include_str!("shaders/dust.vert");
+const DUST_FRAG: &str = include_str!("shaders/dust.frag");
+const MAX_DUST: usize = 384;
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct DustInstance {
+    sphere: [f32; 4],
+    meta: [f32; 4],
+}
+
+#[repr(C)]
+struct SkyUniforms {
+    inv_view_proj: [f32; 16],
+    eye: [f32; 4],
+    sun: [f32; 4],
+}
+
+#[repr(C)]
+struct DustUniforms {
+    view_proj: [f32; 16],
+    cam_right: [f32; 4],
+    cam_up: [f32; 4],
+    cam_fwd: [f32; 4],
+    eye: [f32; 4],
+    lot: [f32; 4],
+    sun: [f32; 4],
+}
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -273,6 +303,135 @@ fn make_pipeline(ctx: &mut Context, shadow: bool) -> Pipeline {
     )
 }
 
+fn make_sky_pipeline(ctx: &mut Context) -> (Pipeline, Bindings) {
+    let shader = ctx
+        .new_shader(
+            ShaderSource::Glsl {
+                vertex: SKY_VERT,
+                fragment: SKY_FRAG,
+            },
+            ShaderMeta {
+                uniforms: UniformBlockLayout {
+                    uniforms: vec![
+                        UniformDesc::new("InvViewProj", UniformType::Mat4),
+                        UniformDesc::new("Eye", UniformType::Float4),
+                        UniformDesc::new("Sun", UniformType::Float4),
+                    ],
+                },
+                images: vec![],
+            },
+        )
+        .expect("desktop sky shaders");
+    let pipeline = ctx.new_pipeline(
+        &[BufferLayout {
+            stride: 8,
+            ..Default::default()
+        }],
+        &[VertexAttribute::new("Corner", VertexFormat::Float2)],
+        shader,
+        PipelineParams {
+            depth_write: false,
+            depth_test: Comparison::Always,
+            cull_face: CullFace::Nothing,
+            ..Default::default()
+        },
+    );
+    let verts: [[f32; 2]; 3] = [[-1., -1.], [3., -1.], [-1., 3.]];
+    let idx: [u16; 3] = [0, 1, 2];
+    let bindings = Bindings {
+        vertex_buffers: vec![ctx.new_buffer(
+            BufferType::VertexBuffer,
+            BufferUsage::Immutable,
+            BufferSource::slice(&verts),
+        )],
+        index_buffer: ctx.new_buffer(
+            BufferType::IndexBuffer,
+            BufferUsage::Immutable,
+            BufferSource::slice(&idx),
+        ),
+        images: vec![],
+    };
+    (pipeline, bindings)
+}
+
+fn make_dust_pipeline(ctx: &mut Context) -> (Pipeline, Bindings) {
+    let shader = ctx
+        .new_shader(
+            ShaderSource::Glsl {
+                vertex: DUST_VERT,
+                fragment: DUST_FRAG,
+            },
+            ShaderMeta {
+                uniforms: UniformBlockLayout {
+                    uniforms: vec![
+                        UniformDesc::new("ViewProj", UniformType::Mat4),
+                        UniformDesc::new("CamRight", UniformType::Float4),
+                        UniformDesc::new("CamUp", UniformType::Float4),
+                        UniformDesc::new("CamFwd", UniformType::Float4),
+                        UniformDesc::new("Eye", UniformType::Float4),
+                        UniformDesc::new("Lot", UniformType::Float4),
+                        UniformDesc::new("Sun", UniformType::Float4),
+                    ],
+                },
+                images: vec![],
+            },
+        )
+        .expect("desktop dust shaders");
+    let pipeline = ctx.new_pipeline(
+        &[
+            BufferLayout {
+                stride: 8,
+                ..Default::default()
+            },
+            BufferLayout {
+                step_func: VertexStep::PerInstance,
+                stride: std::mem::size_of::<DustInstance>() as i32,
+                ..Default::default()
+            },
+        ],
+        &[
+            VertexAttribute::new("Corner", VertexFormat::Float2),
+            VertexAttribute::with_buffer("Sphere", VertexFormat::Float4, 1),
+            VertexAttribute::with_buffer("Meta", VertexFormat::Float4, 1),
+        ],
+        shader,
+        PipelineParams {
+            depth_write: false,
+            depth_test: Comparison::LessOrEqual,
+            cull_face: CullFace::Nothing,
+            color_blend: Some(BlendState::new(
+                Equation::Add,
+                BlendFactor::Value(BlendValue::SourceAlpha),
+                BlendFactor::OneMinusValue(BlendValue::SourceAlpha),
+            )),
+            ..Default::default()
+        },
+    );
+    let quad: [[f32; 2]; 4] = [[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]];
+    let idx: [u16; 6] = [0, 1, 2, 0, 2, 3];
+    let bindings = Bindings {
+        vertex_buffers: vec![
+            ctx.new_buffer(
+                BufferType::VertexBuffer,
+                BufferUsage::Immutable,
+                BufferSource::slice(&quad),
+            ),
+            ctx.new_buffer(
+                BufferType::VertexBuffer,
+                BufferUsage::Stream,
+                BufferSource::empty::<DustInstance>(MAX_DUST),
+            ),
+        ],
+        index_buffer: ctx.new_buffer(
+            BufferType::IndexBuffer,
+            BufferUsage::Immutable,
+            BufferSource::slice(&idx),
+        ),
+        images: vec![],
+    };
+    (pipeline, bindings)
+}
+
 #[repr(C)]
 struct Uniforms {
     view_proj: [f32; 16],
@@ -454,6 +613,11 @@ pub struct Renderer {
     shadow_pass: RenderPass,
     shadow_pipe: Pipeline,
     scene_pipe: Pipeline,
+    sky_pipe: Pipeline,
+    sky_bind: Bindings,
+    dust_pipe: Pipeline,
+    dust_bind: Bindings,
+    dust: Vec<DustInstance>,
     cached: Option<(usize, usize)>,
     old_tick: u64,
     old_mix: (f32, f32),
@@ -472,6 +636,8 @@ impl Renderer {
         );
         let shadow_pipe = make_pipeline(ctx, true);
         let scene_pipe = make_pipeline(ctx, false);
+        let (sky_pipe, sky_bind) = make_sky_pipeline(ctx);
+        let (dust_pipe, dust_bind) = make_dust_pipeline(ctx);
         let params = TextureParams {
             width: SHADOW,
             height: SHADOW,
@@ -507,6 +673,11 @@ impl Renderer {
             fixed_shadow: None,
             shadow_pipe,
             scene_pipe,
+            sky_pipe,
+            sky_bind,
+            dust_pipe,
+            dust_bind,
+            dust: Vec::with_capacity(MAX_DUST),
             cached: None,
             old_tick: 0,
             motion: BlockMotion {
@@ -663,6 +834,39 @@ impl Renderer {
         if changed {
             self.moving(ctx, sim, sample, phase);
         }
+        // Populate volumetric dust & smoke plumes at this live or replay time,
+        // sorted back-to-front for clean alpha blending.
+        let partial = sample.map_or(if phase < 1. { phase } else { 0. }, |s| {
+            (s.next.stats.ticks - s.frame.stats.ticks) as f32 * s.mix
+        });
+        let plume_tick = if sample.is_none() && phase < 1. {
+            self.motion.stamp.map_or(stats.ticks, |s| s.ticks)
+        } else {
+            stats.ticks
+        };
+        let eye = camera.eye();
+        self.dust.clear();
+        sim.for_plumes(plume_tick, partial, |pos, radius, age, kind, seed| {
+            if self.dust.len() < MAX_DUST {
+                let kind_id = kind as u8 as f32;
+                let norm_seed = (seed & 0xFFFF) as f32 / 65535.;
+                self.dust.push(DustInstance {
+                    sphere: [pos.x, pos.y, pos.z, radius],
+                    meta: [age, kind_id, norm_seed, 0.],
+                });
+            }
+        });
+        if !self.dust.is_empty() {
+            self.dust.sort_unstable_by(|a, b| {
+                let da = (vec3(a.sphere[0], a.sphere[1], a.sphere[2]) - eye).length_squared();
+                let db = (vec3(b.sphere[0], b.sphere[1], b.sphere[2]) - eye).length_squared();
+                db.total_cmp(&da)
+            });
+            ctx.buffer_update(
+                self.dust_bind.vertex_buffers[1],
+                BufferSource::slice(&self.dust),
+            );
+        }
         self.draw_scene(
             ctx,
             camera,
@@ -693,6 +897,7 @@ impl Renderer {
             self.balls.instances.clear();
             self.static_blocks.instances.clear();
             self.chunks.instances.clear();
+            self.dust.clear();
             table.visit(phase, |p, s, q, w| {
                 self.chunks
                     .instances
@@ -779,16 +984,32 @@ impl Renderer {
         // OpenGL clears honor the pipeline's current write mask.
         ctx.apply_pipeline(&self.scene_pipe);
         ctx.begin_pass(target, PassAction::clear_color(0.792, 0.827, 0.841, 1.));
+        let vp = camera.view_proj(aspect);
+        let eye = camera.eye();
+        // Atmospheric daylight sky dome first (depth write off).
+        ctx.apply_pipeline(&self.sky_pipe);
+        ctx.apply_bindings(&self.sky_bind);
+        let sky_u = SkyUniforms {
+            inv_view_proj: vp.inverse().to_cols_array(),
+            eye: eye.extend(1.).to_array(),
+            sun: sun.extend(0.).to_array(),
+        };
+        ctx.apply_uniforms(UniformsSource::table(&sky_u));
+        ctx.draw(0, 3, 1);
+
+        // Opaque masonry, debris, cannonballs and ground.
+        ctx.apply_pipeline(&self.scene_pipe);
+        let lot_vec = [
+            dim.x * 0.5,
+            dim.z * 0.5,
+            camera.distance.max(dim.length() * 0.68),
+            density,
+        ];
         let u = Uniforms {
-            view_proj: camera.view_proj(aspect).to_cols_array(),
+            view_proj: vp.to_cols_array(),
             light_proj: light.to_cols_array(),
-            eye: camera.eye().extend(1.).to_array(),
-            lot: [
-                dim.x * 0.5,
-                dim.z * 0.5,
-                camera.distance.max(dim.length() * 0.68),
-                density,
-            ],
+            eye: eye.extend(1.).to_array(),
+            lot: lot_vec,
             sun: sun.extend(0.).to_array(),
         };
         ctx.apply_uniforms(UniformsSource::table(&u));
@@ -796,6 +1017,31 @@ impl Renderer {
         self.chunks.draw(ctx, false);
         self.balls.draw(ctx, false);
         self.ground.draw(ctx, false);
+
+        // Alpha-blended volumetric dust, smoke and impact flashes.
+        if !self.dust.is_empty() {
+            let out = camera.out();
+            let right = Vec3::Y.cross(out).normalize_or_zero();
+            let right = if right.length_squared() > 0.5 {
+                right
+            } else {
+                Vec3::X
+            };
+            let up = out.cross(right).normalize_or_zero();
+            let dust_u = DustUniforms {
+                view_proj: vp.to_cols_array(),
+                cam_right: right.extend(0.).to_array(),
+                cam_up: up.extend(0.).to_array(),
+                cam_fwd: (-out).extend(0.).to_array(),
+                eye: eye.extend(1.).to_array(),
+                lot: lot_vec,
+                sun: sun.extend(0.).to_array(),
+            };
+            ctx.apply_pipeline(&self.dust_pipe);
+            ctx.apply_bindings(&self.dust_bind);
+            ctx.apply_uniforms(UniformsSource::table(&dust_u));
+            ctx.draw(0, 6, self.dust.len() as i32);
+        }
         ctx.end_render_pass();
     }
 }

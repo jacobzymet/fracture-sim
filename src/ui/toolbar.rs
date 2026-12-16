@@ -77,6 +77,42 @@ impl Hud {
         self.paint.centered("?", w - 30., 31., 14., true, PAPER);
     }
 
+    pub(super) fn mute_button(&mut self, w: f32, muted: bool, p: Vec2) {
+        let r = [w - 92., 12., 38., 40.];
+        self.button(r, Action::Mute, p);
+        let cx = r[0] + 19.;
+        let cy = 32.;
+        let ink = if muted { QUIET } else { PAPER };
+        self.paint.rect(cx - 9., cy - 3.2, 4.2, 6.4, ink);
+        self.paint.triangle(
+            [cx - 5.5, cy - 3.2],
+            [cx + 0.5, cy - 7.5],
+            [cx + 0.5, cy + 7.5],
+            ink,
+        );
+        self.paint.triangle(
+            [cx - 5.5, cy - 3.2],
+            [cx + 0.5, cy + 7.5],
+            [cx - 5.5, cy + 3.2],
+            ink,
+        );
+        if muted {
+            self.paint
+                .line([cx + 4., cy - 3.2], [cx + 9.5, cy + 3.2], 1.7, QUIET);
+            self.paint
+                .line([cx + 9.5, cy - 3.2], [cx + 4., cy + 3.2], 1.7, QUIET);
+        } else {
+            self.paint
+                .line([cx + 4., cy - 3.5], [cx + 5.6, cy], 1.6, ACCENT);
+            self.paint
+                .line([cx + 5.6, cy], [cx + 4., cy + 3.5], 1.6, ACCENT);
+            self.paint
+                .line([cx + 7., cy - 6.], [cx + 9.2, cy], 1.6, PAPER);
+            self.paint
+                .line([cx + 9.2, cy], [cx + 7., cy + 6.], 1.6, PAPER);
+        }
+    }
+
     pub(super) fn player(&mut self, w: f32, edges: (f32, f32), p: Vec2, state: Player) {
         let bar = Band::fit(w, edges.0, edges.1);
         let button_w = if bar.full { 89. } else { 40. };
@@ -229,7 +265,8 @@ impl Hud {
         };
 
         self.help_button(w, p);
-        let mut x = w - 56.;
+        self.mute_button(w, s.muted, p);
+        let mut x = w - 96.;
         let view = if s.first_person {
             if spacious {
                 "First person"
@@ -240,9 +277,9 @@ impl Hud {
             "Orbit"
         };
         for (title, action, key, wide, compact) in [
-            (view, Action::Camera, "V", 124., 62.),
-            ("Replay", Action::Replay, "L", 98., 66.),
-            ("Gravity", Action::Lab, "G", 104., 76.),
+            (view, Action::Camera, "V", 124., 56.),
+            ("Replay", Action::Replay, "L", 98., 60.),
+            ("Gravity", Action::Lab, "G", 104., 68.),
         ] {
             if watching && action != Action::Camera {
                 continue;
@@ -301,7 +338,7 @@ mod tests {
             } else {
                 230.
             };
-            let right = w - if width >= 1152 { 394. } else { 272. };
+            let right = w - if width >= 1152 { 434. } else { 292. };
             let b = Band::fit(w, left, right);
             assert!(b.start >= left && b.end <= right);
         }

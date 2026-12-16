@@ -6,12 +6,14 @@ use super::*;
 pub(super) struct Carried {
     pub group: BlockBox,
     start: u64,
+    fall_ticks: u32,
     duration: u32,
     initial: Vec3,
     final_pos: Vec3,
     orientation: Quat,
     final_rot: Quat,
-    rise: f32,
+    vy: f32,
+    bounce: f32,
 }
 
 fn floor(q: Quat, half: Vec3) -> f32 {
@@ -21,20 +23,45 @@ fn floor(q: Quat, half: Vec3) -> f32 {
 impl Carried {
     fn pose(&self, tick: u64, partial: f32, cell: f32) -> (Vec3, Quat) {
         let age = tick.saturating_sub(self.start) as f32 + partial;
+        if age <= 0. || self.duration == 0 {
+            return if self.duration == 0 {
+                (self.final_pos, self.final_rot)
+            } else {
+                (self.initial, self.orientation)
+            };
+        }
         if age >= self.duration as f32 {
             return (self.final_pos, self.final_rot);
         }
-        let t = age / self.duration as f32;
-        let drift = t * (1.4 - 0.4 * t);
-        // Keep a coherent silhouette at the beginning of a fall. The
-        // smaller pieces tumble apart as they get closer to the ground.
-        let q = self.orientation.lerp(self.final_rot, t * t * t);
-        let mut pos = self.initial.lerp(self.final_pos, drift);
-        pos.y =
-            self.initial.y + (self.final_pos.y - self.initial.y) * t * t + self.rise * t * (1. - t);
         let half = (self.group.size.as_vec3() * 0.5 - 0.018) * cell;
-        pos.y = pos.y.max(floor(q, half));
-        (pos, q)
+        let fall_t = self.fall_ticks.max(1) as f32;
+        if age < fall_t {
+            // Exact ballistic free-fall under -32 gravity matching rigid bodies.
+            let u = age / fall_t;
+            let secs = age * DT;
+            let drift = u * (1.22 - 0.22 * u) * 0.88;
+            let q = self
+                .orientation
+                .lerp(self.final_rot, (u * u * (3. - 2. * u)) * 0.85)
+                .normalize();
+            let mut pos = self.initial.lerp(self.final_pos, drift);
+            pos.y = self.initial.y + self.vy * secs - 16. * secs * secs;
+            pos.y = pos.y.max(floor(q, half));
+            (pos, q)
+        } else {
+            // Brief damped settling hop and slide to final resting pose.
+            let rem = (self.duration - self.fall_ticks).max(1) as f32;
+            let b = ((age - fall_t) / rem).clamp(0., 1.);
+            let ease = 1. - (1. - b) * (1. - b);
+            let q = self
+                .orientation
+                .lerp(self.final_rot, 0.85 + 0.15 * ease)
+                .normalize();
+            let mut pos = self.initial.lerp(self.final_pos, 0.88 + 0.12 * ease);
+            let hop = 4. * b * (1. - b) * self.bounce;
+            pos.y = (self.final_pos.y + hop).max(floor(q, half));
+            (pos, q)
+        }
     }
 }
 
@@ -51,14 +78,12 @@ impl Sandbox {
         let half = (block.size.as_vec3() * 0.5 - 0.018) * cell;
         let grounded = resting && center.y <= floor(q, half) + 0.25;
         let seed = (block.min.x + block.min.y * 157 + block.min.z * 17509) as u32;
-        let yaw = noise(seed + 9) * 3.1;
-        let turn = if noise(seed + 8) > 0.7 {
+        let yaw = noise(seed + 9) * std::f32::consts::TAU;
+        let turn = if noise(seed + 8) > 0.65 {
             std::f32::consts::FRAC_PI_2
         } else {
             0.
         };
-        // A brief, deterministic tumble eases into a flat resting pose. The
-        // extra pieces are visual, not additional collision bodies.
         let final_rot = if grounded {
             q
         } else {
@@ -66,29 +91,64 @@ impl Sandbox {
         };
         let floor_y = floor(final_rot, half);
         let fall = (center.y - floor_y).max(0.);
-        let length = ((fall / 16.).sqrt() + velocity.y * 0.023).clamp(0.18, 9.);
+        let vy = velocity.y.clamp(-120., 45.);
+        let fall_secs = if grounded {
+            0.
+        } else {
+            ((vy + (vy * vy + 64. * fall).sqrt()) / 32.).clamp(0.14, 9.)
+        };
+        let bounce = if grounded || fall < 1.5 {
+            0.
+        } else {
+            (fall * 0.065).clamp(0.18, 2.2)
+        };
+        let settle_secs = if bounce > 0. {
+            (2. * (2. * bounce / 32.).sqrt()).clamp(0.12, 0.55)
+        } else {
+            0.
+        };
         let scatter = vec3(noise(seed + 15) - 0.5, 0., noise(seed + 23) - 0.5);
         let mut final_pos =
-            center + velocity * length * 0.68 + scatter * (0.55 + fall.sqrt() * 1.3);
+            center + velocity * fall_secs * 0.72 + scatter * (0.65 + fall.sqrt() * 1.4);
         final_pos.y = floor_y;
         if grounded {
             final_pos = center;
         }
+        let fall_ticks = if grounded {
+            0
+        } else {
+            (fall_secs / DT).ceil() as u32
+        };
         let duration = if grounded {
             0
         } else {
-            (length / DT).ceil() as u32
+            fall_ticks + (settle_secs / DT).ceil() as u32
         };
         self.carried.push(Carried {
             group: block,
             start: self.stats.ticks,
+            fall_ticks,
             duration,
             initial: center,
             final_pos,
             orientation: q,
             final_rot,
-            rise: (velocity.y * length).clamp(-fall, 12.),
+            vy,
+            bounce,
         });
+        if !grounded && fall > 2. && fall_ticks > 4 {
+            let size = (block.count() as f32).cbrt() * cell;
+            if self.carried_landings.len() < 128
+                || (self.carried_landings.len() < 256 && size >= 1.5)
+            {
+                self.carried_landings.push((
+                    self.stats.ticks + fall_ticks as u64,
+                    final_pos,
+                    size,
+                    (fall * 0.08).clamp(0.2, 1.),
+                ));
+            }
+        }
         self.stats.carried = self.carried.len();
         self.stats.moving_until = self
             .stats

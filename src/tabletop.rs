@@ -53,7 +53,11 @@ impl Lab {
             .seek((fraction * self.world.last() as f32).round() as usize);
     }
 
-    pub fn update(&mut self, dt: f32) {
+    pub fn speed_scale(&self) -> f32 {
+        SPEEDS[self.speed]
+    }
+
+    pub fn update(&mut self, dt: f32, audio: &audio::Audio) {
         if self.paused {
             return;
         }
@@ -65,6 +69,7 @@ impl Lab {
             || {
                 self.interpolate = true;
                 self.world.advance();
+                audio.play(self.world.sounds_at(self.world.tick()));
                 start.elapsed()
             },
         );
@@ -73,7 +78,14 @@ impl Lab {
         }
     }
 
-    pub fn status(&self, hidden: bool, help: bool, camera: &Orbit, size: Vec2) -> ui::TableStatus {
+    pub fn status(
+        &self,
+        hidden: bool,
+        help: bool,
+        muted: bool,
+        camera: &Orbit,
+        size: Vec2,
+    ) -> ui::TableStatus {
         let mut centers = [None; 2];
         if self.world.arrangement == Arrangement::Ballast && !hidden && !help {
             let proj = camera.view_proj(size.x / size.y);
@@ -98,12 +110,14 @@ impl Lab {
             speed: self.speed,
             hidden,
             help,
+            muted,
         }
     }
 }
 
 impl App {
     pub(super) fn open_table(&mut self) {
+        self.audio.silence_beds();
         self.lab = Some(Box::new(Lab::new(self.camera, self.captured)));
         self.capture(false);
         self.return_hidden = self.hidden;
@@ -147,6 +161,10 @@ impl App {
             Action::Step => {
                 lab.set_paused(true);
                 lab.world.advance();
+                self.audio.play(lab.world.sounds_at(lab.world.tick()));
+            }
+            Action::Mute => {
+                self.audio.toggle_mute();
             }
             Action::Previous => {
                 lab.set_paused(true);
@@ -191,6 +209,7 @@ impl App {
             R => self.table_action(Action::Reset),
             F => self.table_action(Action::Frame),
             H => self.hidden = !self.hidden,
+            U => self.table_action(Action::Mute),
             Space => self.table_action(Action::Pause),
             T => self.table_action(Action::Speed),
             Key1 => self.table_action(Action::Layout(Arrangement::Spiral)),
@@ -208,21 +227,22 @@ mod tests {
     use super::*;
     #[test]
     fn table_pause_rewind_and_resume_do_not_skip_or_rebuild() {
+        let audio = audio::Audio::silent();
         let mut l = Lab::new(Orbit::table(Arrangement::Spiral, vec2(800., 600.)), false);
-        l.update(0.05);
+        l.update(0.05, &audio);
         assert_eq!(l.world.tick(), 0);
         l.toggle();
         for _ in 0..8 {
-            l.update(DT);
+            l.update(DT, &audio);
         }
         assert_eq!(l.world.tick(), 8);
         l.seek(0.5);
-        l.update(0.05);
+        l.update(0.05, &audio);
         assert_eq!(l.world.tick(), 4);
         assert_eq!(l.world.last(), 8);
         l.toggle();
         assert_eq!(l.phase(), 1.);
-        l.update(DT * 1.5);
+        l.update(DT * 1.5, &audio);
         assert_eq!(l.world.tick(), 5);
         assert_eq!(l.world.last(), 8);
         assert!((l.phase() - 0.5).abs() < 1e-5);

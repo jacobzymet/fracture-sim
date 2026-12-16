@@ -47,6 +47,7 @@ Click the scene name or press `Tab`. Each preview is a real view of that scene. 
 | Jump to the first ten scenes | `1`–`9`, then `0` for Vaulted hall |
 | Collapse / restore bottom controls | `C` or the chevron on the right |
 | Hide / restore interface | `H` |
+| Mute / unmute sound | `U` or the speaker icon in the header |
 | Open controls | `?` or `F1` · `Esc` to close |
 
 Movement keys enter first person automatically. Look up and hold `W` to climb, or look down and hold `W` to descend. Hold `Shift` to fly 3.25 times as fast. Release the movement keys to hover. You can fly over a building or through a large enough opening, but not through intact blocks or below ground.
@@ -63,7 +64,7 @@ In **Drop**, two toy cubes with a tenfold mass difference fall 2.4 metres from r
 
 Drag to orbit, Shift-drag to pan, and press `F` to fit. Slow down with `T`, scrub the bottom track to pause, or press `,` and `.` to step through individual frames. `R` rewinds the run without discarding the recording. Choosing a layout starts a fresh run. Your sandbox waits unchanged until you return with `G` or **Sandbox**.
 
-The tabletop solves contacts twice per 90 Hz tick, or four times in the calibrated drop. It stores each dynamic body's transform once per tick, in a packed 28-byte record, until the pieces settle or the recording reaches 24 seconds. Fixed pieces do not consume history and each part of a rigid assembly shares one recorded pose. The tabletop runs on a dedicated single-worker pool. The sandbox and tabletop both check the swept paths of fast-moving rigid blocks between ticks to catch thin surfaces. Visual-only pieces beyond the sandbox’s physics budget are not covered. Replaying restores those transforms rather than repeating the calculation. Between ticks, the renderer smooths tile positions and rotations. In the main sandbox it also smooths compatible block poses, but snaps to the new state when the arrangement changes. Drawn poses never change simulation results.
+The tabletop solves contacts twice per 90 Hz tick, or four times in the calibrated drop. It stores each dynamic body's transform once per tick, in a packed 28-byte record, until the pieces settle or the recording reaches 24 seconds. Fixed pieces do not consume history and each part of a rigid assembly shares one recorded pose. The tabletop runs on a dedicated single-worker pool. To catch thin surfaces, the tabletop checks the swept paths of fast-moving blocks between ticks. Sandbox debris instead uses predictive contacts that look ahead by each pair's relative motion, which stays cheap when hundreds of pieces land in one pile. Visual-only pieces beyond the sandbox’s physics budget are not covered. Replaying restores those transforms rather than repeating the calculation. Between ticks, the renderer smooths tile positions and rotations. In the main sandbox it also smooths compatible block poses, but snaps to the new state when the arrangement changes. Drawn poses never change simulation results.
 
 ## City Skyline
 

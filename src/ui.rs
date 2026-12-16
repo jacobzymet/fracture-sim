@@ -101,6 +101,7 @@ pub enum Action {
     Change(Param),
     Effect(Burst),
     Camera,
+    Mute,
     Help,
     Frame,
 }
@@ -123,6 +124,7 @@ pub struct Status {
     pub show_help: bool,
     pub browsing: Option<Scene>,
     pub hidden: bool,
+    pub muted: bool,
 }
 
 fn contains(r: Rect, p: Vec2) -> bool {

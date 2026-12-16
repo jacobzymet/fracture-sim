@@ -76,6 +76,24 @@ impl Detached {
         }
     }
 
+    pub(super) fn y_range(&self, grid: &Grid) -> Option<(usize, usize)> {
+        match self {
+            Self::Sparse(cells) if cells.is_empty() => None,
+            Self::Sparse(cells) => {
+                let plane = (grid.dim.x * grid.dim.z) as usize;
+                let (mut lo, mut hi) = (usize::MAX, 0);
+                for &(i, _) in cells {
+                    let y = i / plane;
+                    lo = lo.min(y);
+                    hi = hi.max(y);
+                }
+                Some((lo, hi))
+            }
+            Self::Dense { count: 0, .. } => None,
+            Self::Dense { lo, hi, .. } => Some((lo.y as usize, (hi.y - 1).max(lo.y) as usize)),
+        }
+    }
+
     fn bounds(&self, grid: &Grid) -> (IVec3, IVec3) {
         match self {
             Self::Sparse(cells) => grid.bounds(cells.iter().map(|&(i, _)| i)),
