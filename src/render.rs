@@ -381,7 +381,69 @@ struct View {
     changed: bool,
 }
 
+// Cache untouched shadow casters when the fixed mesh is substantial.
+// The combined shadow map retains the original depth format and shader.
+struct FixedShadow {
+    pass: RenderPass,
+    framebuffer: u32,
+    ready: bool,
+}
+
+impl FixedShadow {
+    fn new(ctx: &mut Context) -> Self {
+        let params = TextureParams {
+            width: SHADOW,
+            height: SHADOW,
+            min_filter: FilterMode::Nearest,
+            mag_filter: FilterMode::Nearest,
+            ..Default::default()
+        };
+        let color = ctx.new_render_texture(params);
+        let depth = ctx.new_render_texture(TextureParams {
+            format: TextureFormat::Depth,
+            ..params
+        });
+        let pass = ctx.new_render_pass(color, Some(depth));
+        ctx.begin_pass(Some(pass), PassAction::Nothing);
+        let mut framebuffer = 0i32;
+        // The renderer runs on desktop OpenGL. The pass owns this FBO
+        // for its lifetime; read the name without changing any binding.
+        unsafe { gl::glGetIntegerv(gl::GL_FRAMEBUFFER_BINDING, &mut framebuffer) };
+        ctx.end_render_pass();
+        Self {
+            pass,
+            framebuffer: framebuffer as u32,
+            ready: false,
+        }
+    }
+
+    fn restore(&self) {
+        // Called inside the combined shadow pass: keep its draw binding,
+        // restore the read binding so miniquad sees its usual GL state.
+        unsafe {
+            let mut draw = 0i32;
+            gl::glGetIntegerv(gl::GL_FRAMEBUFFER_BINDING, &mut draw);
+            gl::glBindFramebuffer(gl::GL_READ_FRAMEBUFFER, self.framebuffer);
+            let n = SHADOW as i32;
+            gl::glBlitFramebuffer(
+                0,
+                0,
+                n,
+                n,
+                0,
+                0,
+                n,
+                n,
+                gl::GL_DEPTH_BUFFER_BIT,
+                gl::GL_NEAREST,
+            );
+            gl::glBindFramebuffer(gl::GL_READ_FRAMEBUFFER, draw as u32);
+        }
+    }
+}
+
 pub struct Renderer {
+    fixed_shadow: Option<FixedShadow>,
     table_key: Option<(Arrangement, usize, f32)>,
     motion: BlockMotion,
     ground: Batch,
@@ -441,6 +503,7 @@ impl Renderer {
             chunks: Batch::new(ctx, cube(), shadow, MAX_RUBBLE),
             balls: Batch::new(ctx, sphere(), shadow, 1),
             shadow_pass,
+            fixed_shadow: None,
             shadow_pipe,
             scene_pipe,
             cached: None,
@@ -492,6 +555,9 @@ impl Renderer {
             self.static_blocks.instances = fixed_instances(sim);
         }
         self.static_blocks.upload(ctx);
+        if let Some(shadow) = self.fixed_shadow.as_mut() {
+            shadow.ready = false;
+        }
     }
     fn moving(&mut self, ctx: &mut Context, sim: &Sandbox, sample: Option<Sample<'_>>, phase: f32) {
         // A large batch of loose pieces can include many lightweight tiles.
@@ -665,13 +731,34 @@ impl Renderer {
         let light = Mat4::orthographic_rh_gl(-reach, reach, -reach, reach, 1., reach * 4.)
             * Mat4::look_at_rh(focus + sun * (2. * reach), focus, Vec3::Y);
         if changed {
-            ctx.begin_pass(
-                Some(self.shadow_pass),
-                PassAction::clear_color(1., 1., 1., 1.),
-            );
-            ctx.apply_pipeline(&self.shadow_pipe);
-            ctx.apply_uniforms(UniformsSource::table(&light.to_cols_array()));
-            self.static_blocks.draw(ctx, true);
+            let light = light.to_cols_array();
+            // For a handful of boxes, drawing is cheaper than copying a
+            // full depth image. Keep the ordinary one-pass path there.
+            if self.static_blocks.instances.len() >= 1024 {
+                let fixed = self
+                    .fixed_shadow
+                    .get_or_insert_with(|| FixedShadow::new(ctx));
+                if !fixed.ready {
+                    ctx.begin_pass(Some(fixed.pass), PassAction::clear_color(1., 1., 1., 1.));
+                    ctx.apply_pipeline(&self.shadow_pipe);
+                    ctx.apply_uniforms(UniformsSource::table(&light));
+                    self.static_blocks.draw(ctx, true);
+                    ctx.end_render_pass();
+                    fixed.ready = true;
+                }
+                ctx.begin_pass(Some(self.shadow_pass), PassAction::Nothing);
+                fixed.restore();
+                ctx.apply_pipeline(&self.shadow_pipe);
+                ctx.apply_uniforms(UniformsSource::table(&light));
+            } else {
+                ctx.begin_pass(
+                    Some(self.shadow_pass),
+                    PassAction::clear_color(1., 1., 1., 1.),
+                );
+                ctx.apply_pipeline(&self.shadow_pipe);
+                ctx.apply_uniforms(UniformsSource::table(&light));
+                self.static_blocks.draw(ctx, true);
+            }
             self.chunks.draw(ctx, true);
             self.balls.draw(ctx, true);
             ctx.end_render_pass();
