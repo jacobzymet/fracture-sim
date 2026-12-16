@@ -494,18 +494,18 @@ impl Grid {
             let lean = self.release_overhangs(&cut, |i, kind| extra.push((i, kind)));
             if !extra.is_empty() {
                 if self.sections > 1 {
-                    lost.append(&mut cache.repair(self, &extra));
+                    lost.append(cache.repair(self, &extra), self);
                 } else {
                     // No remaining path runs downward through the removed top.
                     for &(i, _) in &extra {
                         cache.cost[i] = u8::MAX;
                     }
                 }
-                lost.append(&mut extra);
+                lost.append(updates::Detached::Sparse(extra), self);
             }
             cache.update_mesh(self, &cut, &lost);
             self.cache = Some(cache);
-            (self.fragments(&lost, panel_size(lost.len()), false), lean)
+            (lost.pack(self), lean)
         } else {
             let mut detached = self.detach_unsupported();
             let mut released = false;

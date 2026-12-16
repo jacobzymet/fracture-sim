@@ -12,6 +12,88 @@ pub(super) struct Cache {
     base_boxes: usize,
 }
 
+/// Keep ordinary local edits sparse. When the work list has already
+/// switched to a full support pass, a one-byte material mask replaces
+/// millions of padded indices and a second repacking pass.
+pub(super) enum Detached {
+    Sparse(Vec<(usize, u8)>),
+    Dense {
+        material: Vec<u8>,
+        count: usize,
+        lo: IVec3,
+        hi: IVec3,
+    },
+}
+
+impl Detached {
+    pub(super) fn append(&mut self, mut other: Self, grid: &Grid) {
+        match (&mut *self, &mut other) {
+            (Self::Sparse(to), Self::Sparse(from)) => to.append(from),
+            (Self::Sparse(_), Self::Dense { .. }) => {
+                std::mem::swap(self, &mut other);
+                self.append(other, grid);
+            }
+            (
+                Self::Dense {
+                    material,
+                    count,
+                    lo,
+                    hi,
+                },
+                Self::Sparse(from),
+            ) => {
+                for &(i, kind) in from.iter() {
+                    debug_assert_eq!(material[i], 0);
+                    material[i] = kind;
+                    let p = grid.coords(i);
+                    *lo = lo.min(p);
+                    *hi = hi.max(p + 1);
+                }
+                *count += from.len();
+            }
+            (
+                Self::Dense {
+                    material,
+                    count,
+                    lo,
+                    hi,
+                },
+                Self::Dense {
+                    material: from,
+                    count: added,
+                    lo: a,
+                    hi: b,
+                },
+            ) => {
+                for (dst, &src) in material.iter_mut().zip(from.iter()) {
+                    debug_assert!(*dst == 0 || src == 0);
+                    *dst |= src;
+                }
+                *count += *added;
+                *lo = lo.min(*a);
+                *hi = hi.max(*b);
+            }
+        }
+    }
+
+    fn bounds(&self, grid: &Grid) -> (IVec3, IVec3) {
+        match self {
+            Self::Sparse(cells) => grid.bounds(cells.iter().map(|&(i, _)| i)),
+            Self::Dense { lo, hi, .. } => (*lo, *hi),
+        }
+    }
+
+    pub(super) fn pack(self, grid: &Grid) -> Vec<BlockBox> {
+        match self {
+            Self::Sparse(cells) => grid.fragments(&cells, panel_size(cells.len()), false),
+            Self::Dense { count: 0, .. } => Vec::new(),
+            Self::Dense {
+                material, count, ..
+            } => grid.partition(material, panel_size(count), false),
+        }
+    }
+}
+
 impl Grid {
     pub(crate) fn precompute(&mut self) {
         if !self.lots.is_empty() || self.cells.len() < 190_000 {
@@ -107,7 +189,7 @@ impl Grid {
 }
 
 impl Cache {
-    pub(super) fn repair(&mut self, g: &mut Grid, cut: &[(usize, u8)]) -> Vec<(usize, u8)> {
+    pub(super) fn repair(&mut self, g: &mut Grid, cut: &[(usize, u8)]) -> Detached {
         let dist = &mut self.cost;
         // Removing a block can only raise surviving path costs. Invalidate
         // its old shortest-path descendants, retaining the exact costs of all
@@ -120,13 +202,41 @@ impl Cache {
         while next < work.len() {
             if work.len() > g.cells.len() / 10 {
                 *dist = g.support_field();
-                let mut lost = Vec::new();
-                for (i, (&d, kind)) in dist.iter().zip(&mut g.cells).enumerate() {
-                    if d == INF && *kind != 0 {
-                        lost.push((i, std::mem::take(kind)));
+                let mut material = vec![0; g.cells.len()];
+                let mut count = 0;
+                let mut lo = g.dim;
+                let mut hi = IVec3::ZERO;
+                let width = g.dim.x as usize;
+                let depth = g.dim.z as usize;
+                for (row, ((cost, cells), dst)) in dist
+                    .chunks_exact(width)
+                    .zip(g.cells.chunks_exact_mut(width))
+                    .zip(material.chunks_exact_mut(width))
+                    .enumerate()
+                {
+                    let mut left = width;
+                    let mut right = 0;
+                    for (x, ((&d, kind), out)) in cost.iter().zip(cells).zip(dst).enumerate() {
+                        if d == INF && *kind != 0 {
+                            *out = std::mem::take(kind);
+                            count += 1;
+                            left = left.min(x);
+                            right = x + 1;
+                        }
+                    }
+                    if left < right {
+                        let y = (row / depth) as i32;
+                        let z = (row % depth) as i32;
+                        lo = lo.min(ivec3(left as i32, y, z));
+                        hi = hi.max(ivec3(right as i32, y + 1, z + 1));
                     }
                 }
-                return lost;
+                return Detached::Dense {
+                    material,
+                    count,
+                    lo,
+                    hi,
+                };
             }
             let (i, d) = work[next];
             next += 1;
@@ -163,15 +273,19 @@ impl Cache {
                 });
             }
         }
-        changed
-            .iter()
-            .filter(|&&(i, _)| dist[i] == INF)
-            .map(|&(i, _)| (i, std::mem::take(&mut g.cells[i])))
-            .collect()
+        Detached::Sparse(
+            changed
+                .iter()
+                .filter(|&&(i, _)| dist[i] == INF)
+                .map(|&(i, _)| (i, std::mem::take(&mut g.cells[i])))
+                .collect(),
+        )
     }
 
-    pub(super) fn update_mesh(&mut self, g: &Grid, cut: &[(usize, u8)], lost: &[(usize, u8)]) {
-        let (lo, hi) = g.bounds(cut.iter().chain(lost).map(|&(i, _)| i));
+    pub(super) fn update_mesh(&mut self, g: &Grid, cut: &[(usize, u8)], lost: &Detached) {
+        let (a, b) = g.bounds(cut.iter().map(|&(i, _)| i));
+        let (c, d) = lost.bounds(g);
+        let (lo, hi) = (a.min(c), b.max(d));
         let size = hi - lo;
         if self.collision.len() + self.drawing.len() > self.base_boxes * 2 + 512
             || size.element_product() as usize > g.cells.len() / 2
@@ -235,6 +349,85 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn large_tray_release_matches_uncached_materials_and_fixed_surfaces() {
+        let mut grid = Grid::new(ivec3(82, 108, 58), 3);
+        grid.fill([3, 0, 3], [56, 100, 51], 2);
+        grid.fill([64, 0, 2], [16, 105, 32], 1);
+        grid.fill([66, 90, 4], [10, 6, 15], 3);
+        grid.precompute();
+        let mut cache = *grid.cache.take().expect("a stable, indexed tray");
+        let mut cut = Vec::new();
+        for z in 3..54 {
+            for x in 3..59 {
+                let i = grid.index(ivec3(x, 0, z));
+                cut.push((i, std::mem::take(&mut grid.cells[i])));
+            }
+        }
+        let mut reference = grid.clone();
+        let mut sparse = Vec::new();
+        let dist = reference.support_field();
+        for (i, (&d, cell)) in dist.iter().zip(&mut reference.cells).enumerate() {
+            if d == INF && *cell != 0 {
+                sparse.push((i, std::mem::take(cell)));
+            }
+        }
+        let expected = reference.fragments(&sparse, panel_size(sparse.len()), false);
+        let released = cache.repair(&mut grid, &cut);
+        assert!(matches!(released, Detached::Dense { .. }));
+        let (lo, hi) = released.bounds(&grid);
+        assert_eq!((lo, hi), (ivec3(3, 1, 3), ivec3(59, 100, 54)));
+        assert_eq!(grid.cells, reference.cells);
+        cache.update_mesh(&grid, &cut, &released);
+        let fields = |boxes: Vec<BlockBox>| -> Vec<_> {
+            boxes
+                .into_iter()
+                .map(|b| (b.min, b.size, b.material))
+                .collect()
+        };
+        assert_eq!(fields(released.pack(&grid)), fields(expected));
+        assert_eq!(fields(cache.drawing), fields(reference.render_boxes()));
+        assert_eq!(fields(cache.collision), fields(reference.anchored_boxes()));
+    }
+
+    #[test]
+    fn dense_and_sparse_passes_join_without_losing_or_reordering_tiles() {
+        let grid = Grid::new(ivec3(9, 7, 6), 1);
+        let mut mask = vec![0; grid.cells.len()];
+        let a = ivec3(1, 1, 1);
+        let b = ivec3(4, 4, 4);
+        let c = ivec3(3, 2, 1);
+        mask[grid.index(a)] = 1;
+        let mut joined = Detached::Sparse(vec![(grid.index(b), 3)]);
+        joined.append(
+            Detached::Dense {
+                material: mask.clone(),
+                count: 1,
+                lo: a,
+                hi: a + 1,
+            },
+            &grid,
+        );
+        mask[grid.index(a)] = 0;
+        mask[grid.index(c)] = 2;
+        joined.append(
+            Detached::Dense {
+                material: mask,
+                count: 1,
+                lo: c,
+                hi: c + 1,
+            },
+            &grid,
+        );
+        assert_eq!(joined.bounds(&grid), (a, b + 1));
+        let actual: Vec<_> = joined
+            .pack(&grid)
+            .into_iter()
+            .map(|b| (b.min, b.material))
+            .collect();
+        assert_eq!(actual, vec![(a, 1), (c, 2), (b, 3)]);
+    }
+
     #[test]
     fn repeated_and_boundary_cuts_match_the_uncached_lattice() {
         let mut fast = Grid::new(ivec3(59, 91, 42), 7);
