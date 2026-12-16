@@ -7,7 +7,7 @@ use physics_destruction_sim::{
     grid::noise,
     sim::{
         gravity::{Arrangement, Table},
-        Sandbox, Stats,
+        Sandbox, Stats, MAX_RUBBLE,
     },
 };
 use std::io::{BufWriter, Write};
@@ -141,7 +141,12 @@ struct Batch {
 }
 
 impl Batch {
-    fn new(ctx: &mut Context, shape: (Vec<Vertex>, Vec<u16>), shadow: TextureId) -> Self {
+    fn new(
+        ctx: &mut Context,
+        shape: (Vec<Vertex>, Vec<u16>),
+        shadow: TextureId,
+        capacity: usize,
+    ) -> Self {
         let (v, i) = shape;
         let mesh = ctx.new_buffer(
             BufferType::VertexBuffer,
@@ -156,7 +161,7 @@ impl Batch {
         let stream = ctx.new_buffer(
             BufferType::VertexBuffer,
             BufferUsage::Stream,
-            BufferSource::empty::<Instance>(1),
+            BufferSource::empty::<Instance>(capacity),
         );
         let depth = Bindings {
             vertex_buffers: vec![mesh, stream],
@@ -166,8 +171,8 @@ impl Batch {
         let mut bindings = depth.clone();
         bindings.images.push(shadow);
         Self {
-            instances: vec![],
-            capacity: 1,
+            instances: Vec::with_capacity(capacity),
+            capacity,
             elements: i.len() as i32,
             bindings,
             depth,
@@ -417,7 +422,7 @@ impl Renderer {
             ..params
         });
         let shadow_pass = ctx.new_render_pass(dummy, Some(shadow));
-        let mut ground = Batch::new(ctx, ground_tile(), shadow);
+        let mut ground = Batch::new(ctx, ground_tile(), shadow, 40 * 40);
         for z in -20..20 {
             for x in -20..20 {
                 ground.instances.push(Instance::new(
@@ -432,15 +437,18 @@ impl Renderer {
         ground.upload(ctx);
         Self {
             ground,
-            static_blocks: Batch::new(ctx, cube(), shadow),
-            chunks: Batch::new(ctx, cube(), shadow),
-            balls: Batch::new(ctx, sphere(), shadow),
+            static_blocks: Batch::new(ctx, cube(), shadow, 1),
+            chunks: Batch::new(ctx, cube(), shadow, MAX_RUBBLE),
+            balls: Batch::new(ctx, sphere(), shadow, 1),
             shadow_pass,
             shadow_pipe,
             scene_pipe,
             cached: None,
             old_tick: 0,
-            motion: BlockMotion::default(),
+            motion: BlockMotion {
+                from: Vec::with_capacity(MAX_RUBBLE),
+                stamp: None,
+            },
             table_key: None,
             old_mix: (0., 1.),
             old_moving: false,
@@ -486,6 +494,12 @@ impl Renderer {
         self.static_blocks.upload(ctx);
     }
     fn moving(&mut self, ctx: &mut Context, sim: &Sandbox, sample: Option<Sample<'_>>, phase: f32) {
+        // A large batch of loose pieces can include many lightweight tiles.
+        // Reserve for the whole frame before filling either portion, avoiding
+        // repeated copies as the instance list grows.
+        let stats = sample.map_or(sim.stats, |s| s.frame.stats);
+        self.chunks.instances.clear();
+        self.chunks.instances.reserve(stats.bodies + stats.carried);
         if let Some(view) = sample {
             interpolated(
                 &mut self.chunks.instances,
@@ -505,7 +519,6 @@ impl Renderer {
         self.motion.blend(&mut self.chunks.instances, phase);
         // Visual spill is append-only. Reconstruct its recorded transform
         // from the clock rather than storing it hundreds of times.
-        let stats = sample.map_or(sim.stats, |s| s.frame.stats);
         let partial = sample.map_or(0., |s| {
             (s.next.stats.ticks - s.frame.stats.ticks) as f32 * s.mix
         });

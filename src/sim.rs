@@ -50,7 +50,7 @@ impl Sphere {
 const MAX_BALLS: usize = 14;
 // Spend collision work on the largest moving groups. Further fragments
 // continue in the persistent visual layer instead of being deleted.
-const MAX_RUBBLE: usize = 1024;
+pub const MAX_RUBBLE: usize = 1024;
 
 fn na_vec(v: Vec3) -> Vector<f32> {
     Vector::new(v.x, v.y, v.z)
@@ -177,6 +177,9 @@ impl Sandbox {
             ..Stats::default()
         };
         let groups = grid.group_count();
+        // Grow the arenas once while loading, not in the first busy frame.
+        // A full set of loose tiles still fits alongside the fixed groups.
+        let capacity = MAX_RUBBLE + MAX_BALLS;
         let mut sim = Self {
             detail,
             scene,
@@ -191,14 +194,14 @@ impl Sandbox {
             islands: IslandManager::new(),
             broad: DefaultBroadPhase::new(),
             narrow: NarrowPhase::new(),
-            bodies: RigidBodySet::new(),
-            colliders: ColliderSet::new(),
+            bodies: RigidBodySet::with_capacity(capacity),
+            colliders: ColliderSet::with_capacity(capacity + groups + 1),
             impulses: ImpulseJointSet::new(),
             joints: MultibodyJointSet::new(),
             ccd: CCDSolver::new(),
             anchored: vec![None; groups],
             balls: Vec::new(),
-            rubble: Vec::new(),
+            rubble: Vec::with_capacity(MAX_RUBBLE),
             carried: Vec::new(),
             pops: Vec::new(),
         };
