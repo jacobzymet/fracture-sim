@@ -454,7 +454,9 @@ impl Sandbox {
             .saturating_sub(self.rubble.len())
             .min(queue.len());
         for (i, piece) in self.rubble.iter_mut().enumerate() {
-            let b = &mut self.bodies[piece.handle];
+            // IndexMut flags a Rapier body as modified. Don't enqueue an
+            // unchanged body (including sleepers) just to inspect its pose.
+            let b = &self.bodies[piece.handle];
             if b.is_sleeping() {
                 piece.last_vertical = 0.;
                 continue;
@@ -469,6 +471,7 @@ impl Sandbox {
                 if b.translation().y < floor - 0.07 {
                     let mut p = *b.translation();
                     p.y = floor;
+                    let b = &mut self.bodies[piece.handle];
                     b.set_translation(p, true);
                     let mut v = *b.linvel();
                     if v.y < 0. {
@@ -477,7 +480,7 @@ impl Sandbox {
                     }
                 }
             }
-            let current = b.linvel().y;
+            let current = self.bodies[piece.handle].linvel().y;
             if piece.can_split
                 && n < room
                 && piece.last_vertical < -12.
@@ -605,9 +608,16 @@ impl Sandbox {
 
     fn step_active(&mut self) {
         self.impacts();
+        let mut step = self.integration;
+        if self.balls.is_empty() {
+            // A single fast tile used to trigger a second full-world solve
+            // for every stack. Rapier still sweeps and clamps moving blocks
+            // with one CCD pass; only the extra predicted time split goes.
+            step.max_ccd_substeps = 1;
+        }
         self.pipeline.step(
             &Vector::new(0., -32., 0.),
-            &self.integration,
+            &step,
             &mut self.islands,
             &mut self.broad,
             &mut self.narrow,
