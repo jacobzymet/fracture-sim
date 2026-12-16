@@ -227,7 +227,7 @@ fn make_pipeline(ctx: &mut Context, shadow: bool) -> Pipeline {
             ShaderSource::Glsl {
                 vertex: VERTEX,
                 fragment: if shadow {
-                    "#version 150\nout vec4 color; void main(){color=vec4(1.);}"
+                    "#version 150\nvoid main() {}"
                 } else {
                     FRAGMENT
                 },
@@ -262,6 +262,7 @@ fn make_pipeline(ctx: &mut Context, shadow: bool) -> Pipeline {
         PipelineParams {
             depth_write: true,
             depth_test: Comparison::LessOrEqual,
+            color_write: (!shadow, !shadow, !shadow, !shadow),
             cull_face: if shadow {
                 CullFace::Front
             } else {
@@ -739,7 +740,14 @@ impl Renderer {
                     .fixed_shadow
                     .get_or_insert_with(|| FixedShadow::new(ctx));
                 if !fixed.ready {
-                    ctx.begin_pass(Some(fixed.pass), PassAction::clear_color(1., 1., 1., 1.));
+                    ctx.begin_pass(
+                        Some(fixed.pass),
+                        PassAction::Clear {
+                            color: None,
+                            depth: Some(1.),
+                            stencil: None,
+                        },
+                    );
                     ctx.apply_pipeline(&self.shadow_pipe);
                     ctx.apply_uniforms(UniformsSource::table(&light));
                     self.static_blocks.draw(ctx, true);
@@ -753,7 +761,11 @@ impl Renderer {
             } else {
                 ctx.begin_pass(
                     Some(self.shadow_pass),
-                    PassAction::clear_color(1., 1., 1., 1.),
+                    PassAction::Clear {
+                        color: None,
+                        depth: Some(1.),
+                        stencil: None,
+                    },
                 );
                 ctx.apply_pipeline(&self.shadow_pipe);
                 ctx.apply_uniforms(UniformsSource::table(&light));
@@ -763,8 +775,10 @@ impl Renderer {
             self.balls.draw(ctx, true);
             ctx.end_render_pass();
         }
-        ctx.begin_pass(target, PassAction::clear_color(0.792, 0.827, 0.841, 1.));
+        // Restore color writes before clearing the next framebuffer;
+        // OpenGL clears honor the pipeline's current write mask.
         ctx.apply_pipeline(&self.scene_pipe);
+        ctx.begin_pass(target, PassAction::clear_color(0.792, 0.827, 0.841, 1.));
         let u = Uniforms {
             view_proj: camera.view_proj(aspect).to_cols_array(),
             light_proj: light.to_cols_array(),

@@ -194,24 +194,63 @@ impl Cache {
         // Removing a block can only raise surviving path costs. Invalidate
         // its old shortest-path descendants, retaining the exact costs of all
         // unaffected neighbors. A large collapse is cheaper to rebuild once.
+        // Indices and their previous one-byte costs fit in one word.
+        // Keep the hot work queue half the size of a padded pair.
+        let encode = |cell: usize, cost: u8| ((cell as u64) << 8) | u64::from(cost);
+        let decode = |node: u64| ((node >> 8) as usize, node as u8);
+        let plane = (g.dim.x * g.dim.z) as usize;
         let mut work = Vec::with_capacity(cut.len() * 2);
+        let mut first = usize::MAX;
+        let mut last = 0;
         for &(i, _) in cut {
-            work.push((i, std::mem::replace(&mut dist[i], INF)));
+            first = first.min(i);
+            last = last.max(i);
+            work.push(encode(i, std::mem::replace(&mut dist[i], INF)));
+        }
+        let regular_limit = g.cells.len() / 10;
+        let mut limit = regular_limit;
+        let proven_depth = (last / plane + 10) * plane;
+        if !cut.is_empty() {
+            let layers = last / plane - first / plane + 1;
+            let changed_per_layer = cut.len() / layers;
+            // A broad sheet of edits creates a wide upward frontier.
+            // After several such frontiers a linear rescan is cheaper.
+            // Local changes continue using the original sparse threshold.
+            if changed_per_layer >= plane / 8 {
+                limit = limit.min(changed_per_layer.saturating_mul(4).max(65_536));
+            }
         }
         let mut next = 0;
         while next < work.len() {
-            if work.len() > g.cells.len() / 10 {
-                *dist = g.support_field();
+            if work.len() > limit {
+                // A wide but shallow tray can still finish locally. Only
+                // switch early after observing an advancing deep frontier.
+                if work.len() <= regular_limit
+                    && !work
+                        .iter()
+                        .rev()
+                        .take(4096)
+                        .any(|&node| decode(node).0 >= proven_depth)
+                {
+                    limit = (limit + 32_768).min(regular_limit);
+                    continue;
+                }
+                // Unchanged lower layers cannot have a path through a
+                // higher one. Keep their costs and reuse this buffer.
+                drop(work);
+                let first_layer = first / plane;
+                let offset = first_layer * plane;
+                g.refresh_support_field(dist, first_layer);
                 let mut material = vec![0; g.cells.len()];
                 let mut count = 0;
                 let mut lo = g.dim;
                 let mut hi = IVec3::ZERO;
                 let width = g.dim.x as usize;
                 let depth = g.dim.z as usize;
-                for (row, ((cost, cells), dst)) in dist
+                for (row, ((cost, cells), dst)) in dist[offset..]
                     .chunks_exact(width)
-                    .zip(g.cells.chunks_exact_mut(width))
-                    .zip(material.chunks_exact_mut(width))
+                    .zip(g.cells[offset..].chunks_exact_mut(width))
+                    .zip(material[offset..].chunks_exact_mut(width))
                     .enumerate()
                 {
                     let mut left = width;
@@ -225,7 +264,7 @@ impl Cache {
                         }
                     }
                     if left < right {
-                        let y = (row / depth) as i32;
+                        let y = (first_layer + row / depth) as i32;
                         let z = (row % depth) as i32;
                         lo = lo.min(ivec3(left as i32, y, z));
                         hi = hi.max(ivec3(right as i32, y + 1, z + 1));
@@ -238,12 +277,12 @@ impl Cache {
                     hi,
                 };
             }
-            let (i, d) = work[next];
+            let (i, d) = decode(work[next]);
             next += 1;
             g.successors(i, d, |j, expected| {
                 if dist[j] == expected {
                     dist[j] = INF;
-                    work.push((j, expected));
+                    work.push(encode(j, expected));
                 }
             });
         }
@@ -252,7 +291,8 @@ impl Cache {
         let changed = &work[cut.len()..];
         let plane = (g.dim.x * g.dim.z) as usize;
         let mut buckets = vec![Vec::new(); g.span as usize + 1];
-        for &(i, _) in changed {
+        for &node in changed {
+            let (i, _) = decode(node);
             let mut d = if i < plane { 0 } else { dist[i - plane] };
             g.sides(i, |j| d = d.min(dist[j].saturating_add(1)));
             if d <= g.span {
@@ -276,8 +316,9 @@ impl Cache {
         Detached::Sparse(
             changed
                 .iter()
-                .filter(|&&(i, _)| dist[i] == INF)
-                .map(|&(i, _)| (i, std::mem::take(&mut g.cells[i])))
+                .map(|&node| decode(node))
+                .filter(|&(i, _)| dist[i] == INF)
+                .map(|(i, _)| (i, std::mem::take(&mut g.cells[i])))
                 .collect(),
         )
     }
@@ -349,6 +390,119 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fallback_preserves_all_costs_and_materials_below_and_above_a_high_edit() {
+        let mut world = Grid::new(ivec3(76, 143, 54), 5);
+        world.fill([2, 0, 2], [50, 143, 48], 1);
+        world.fill([61, 0, 2], [11, 143, 48], 2);
+        for y in (9..143).step_by(13) {
+            world.fill([15, y, 6], [30, 1, 40], 3);
+        }
+        world.precompute();
+        let mut cache = *world.cache.take().expect("stable support cache");
+        let old_cost = cache.cost.clone();
+        let mut cut = Vec::new();
+        for z in 2..50 {
+            for x in 2..52 {
+                let i = world.index(ivec3(x, 37, z));
+                cut.push((i, std::mem::take(&mut world.cells[i])));
+            }
+        }
+        let mut reference = world.clone();
+        let expected_cost = reference.reference_support_field();
+        let expected = reference.pack_detached(reference.clone().detach_unsupported());
+        for (i, &cost) in expected_cost.iter().enumerate() {
+            if cost == INF {
+                reference.cells[i] = 0;
+            }
+        }
+        let actual = cache.repair(&mut world, &cut);
+        assert!(matches!(actual, Detached::Dense { .. }));
+        let prefix = 37 * world.dim.x as usize * world.dim.z as usize;
+        assert_eq!(&cache.cost[..prefix], &old_cost[..prefix]);
+        assert_eq!(cache.cost, expected_cost);
+        assert_eq!(world.cells, reference.cells);
+        let shape = |pieces: Vec<BlockBox>| -> Vec<_> {
+            pieces
+                .into_iter()
+                .map(|b| (b.min, b.size, b.material))
+                .collect()
+        };
+        assert_eq!(shape(actual.pack(&world)), shape(expected));
+    }
+
+    #[test]
+    fn a_wide_shallow_edit_finishes_locally() {
+        let mut world = Grid::new(ivec3(300, 120, 300), 4);
+        world.fill([20, 0, 11], [120, 7, 100], 2);
+        world.fill([200, 0, 155], [24, 110, 15], 1);
+        world.precompute();
+        let mut cache = *world.cache.take().expect("stable support cache");
+        let mut cut = Vec::with_capacity(12_000);
+        for z in 11..111 {
+            for x in 20..140 {
+                let i = world.index(ivec3(x, 0, z));
+                cut.push((i, std::mem::take(&mut world.cells[i])));
+            }
+        }
+        let expected = world.reference_support_field();
+        let removed = cache.repair(&mut world, &cut);
+        assert!(matches!(removed, Detached::Sparse(_)));
+        assert_eq!(cache.cost, expected);
+        assert_eq!(
+            removed
+                .pack(&world)
+                .into_iter()
+                .map(BlockBox::count)
+                .sum::<usize>(),
+            72_000
+        );
+    }
+
+    #[test]
+    fn successive_local_edits_match_full_support_after_large_updates() {
+        let mut world = Grid::new(ivec3(72, 116, 52), 4);
+        world.fill([4, 0, 4], [61, 116, 44], 1);
+        world.fill([26, 20, 18], [22, 85, 25], 2);
+        world.precompute();
+        let mut cache = *world.cache.take().expect("stable support cache");
+        for pass in 0..12 {
+            let y = 8 + pass * 7;
+            let mut cut = Vec::new();
+            let width = if pass % 3 == 0 { 48 } else { 4 + pass };
+            let depth = if pass % 3 == 0 { 40 } else { 3 + pass };
+            for z in 6..6 + depth {
+                for x in 6..6 + width {
+                    let i = world.index(ivec3(x, y, z));
+                    let tile = std::mem::take(&mut world.cells[i]);
+                    if tile != 0 {
+                        cut.push((i, tile));
+                    }
+                }
+            }
+            let expected = world.reference_support_field();
+            let mut reference = world.clone();
+            let all_loose = reference.detach_unsupported();
+            let initial_count = world.cells.iter().filter(|&&cell| cell != 0).count();
+            let removed = cache.repair(&mut world, &cut);
+            assert_eq!(cache.cost, expected);
+            assert_eq!(world.cells, reference.cells);
+            assert_eq!(
+                removed
+                    .pack(&world)
+                    .into_iter()
+                    .map(BlockBox::count)
+                    .sum::<usize>(),
+                all_loose.iter().filter(|&&cell| cell != 0).count()
+            );
+            assert_eq!(
+                initial_count,
+                world.cells.iter().filter(|&&cell| cell != 0).count()
+                    + all_loose.iter().filter(|&&cell| cell != 0).count()
+            );
+        }
+    }
+
     #[test]
     fn large_tray_release_matches_uncached_materials_and_fixed_surfaces() {
         let mut grid = Grid::new(ivec3(82, 108, 58), 3);

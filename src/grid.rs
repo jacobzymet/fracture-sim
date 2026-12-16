@@ -282,15 +282,20 @@ impl Grid {
     // occupied cells, none of the surviving costs can improve. An improvement
     // must first cross into a *new* cell, so seed just those transitions.
     fn support_field(&self) -> Vec<u8> {
-        let plane = (self.dim.x * self.dim.z) as usize;
         let mut cost = vec![u8::MAX; self.cells.len()];
+        self.refresh_support_field(&mut cost, 0);
+        cost
+    }
+
+    fn refresh_support_field(&self, cost: &mut [u8], first_layer: usize) {
+        let plane = (self.dim.x * self.dim.z) as usize;
         let mut queue = VecDeque::new();
-        for (d, &cell) in cost.iter_mut().take(plane).zip(&self.cells) {
-            if cell != 0 {
-                *d = 0;
+        if first_layer == 0 {
+            for (d, &cell) in cost.iter_mut().take(plane).zip(&self.cells) {
+                *d = if cell != 0 { 0 } else { u8::MAX };
             }
         }
-        for start in (plane..self.cells.len()).step_by(plane) {
+        for start in (first_layer.max(1) * plane..self.cells.len()).step_by(plane) {
             let below = start - plane..start;
             if self.cells[below.clone()] == self.cells[start..start + plane] {
                 cost.copy_within(below, start);
@@ -298,9 +303,8 @@ impl Grid {
             }
             for i in start..start + plane {
                 if self.cells[i] == 0 {
-                    continue;
-                }
-                if self.cells[i - plane] != 0 {
+                    cost[i] = u8::MAX;
+                } else if self.cells[i - plane] != 0 {
                     cost[i] = cost[i - plane];
                 } else {
                     let mut best = u8::MAX;
@@ -312,6 +316,8 @@ impl Grid {
                     if best < self.span {
                         cost[i] = best + 1;
                         queue.push_back(i);
+                    } else {
+                        cost[i] = u8::MAX;
                     }
                 }
             }
@@ -327,7 +333,6 @@ impl Grid {
                 }
             }
         }
-        cost
     }
 
     // Full 0/1 graph walk retained as an independent test oracle.

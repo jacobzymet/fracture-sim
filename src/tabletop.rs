@@ -58,11 +58,16 @@ impl Lab {
             return;
         }
         let start = Instant::now();
-        self.debt = pace(self.debt + dt * SPEEDS[self.speed], dt, || {
-            self.interpolate = true;
-            self.world.advance();
-            start.elapsed()
-        });
+        self.debt = pace(
+            self.debt + dt * SPEEDS[self.speed],
+            dt,
+            Duration::ZERO,
+            || {
+                self.interpolate = true;
+                self.world.advance();
+                start.elapsed()
+            },
+        );
         if self.world.at_end() {
             self.set_paused(true);
         }

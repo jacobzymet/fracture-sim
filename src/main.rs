@@ -665,15 +665,31 @@ impl App {
 // Bound catch-up work, not the fixed physics step. A slow frame must not
 // queue a second long stretch of simulation before the next input poll.
 // No state is skipped: under sustained load game time simply runs slower.
-fn pace(mut debt: f32, frame_time: f32, mut tick: impl FnMut() -> Duration) -> f32 {
+fn pace(
+    mut debt: f32,
+    frame_time: f32,
+    earlier_work: Duration,
+    mut tick: impl FnMut() -> Duration,
+) -> f32 {
     // A display running at 20 Hz normally needs four or five ticks per
     // frame. A fixed 12 ms cutoff starves it even when full speed is
     // sustainable. Allow more catch-up on slower displays, but cap stalls.
     let budget = Duration::from_secs_f32((frame_time * 0.72).clamp(0.012, 0.040));
+    let slack = (budget / 8).max(Duration::from_millis(2));
+    let mut previous = earlier_work;
     while debt >= DT {
         debt -= DT;
-        if tick() >= budget {
+        let elapsed = tick();
+        if elapsed >= budget {
             return debt.min(2. * DT);
+        }
+        let last_tick = elapsed.saturating_sub(previous);
+        previous = elapsed;
+        // Keep the final ordinary due tick and tolerate a small overshoot.
+        // When catching up several steps after a stall, don't blindly start
+        // another expensive one. Retain the debt unless we actually overran.
+        if debt >= 2. * DT && elapsed + last_tick > budget + slack {
+            return debt.min(0.1);
         }
     }
     debt
@@ -741,7 +757,7 @@ impl EventHandler for App {
             w.advance(dt, &self.reel);
         } else if !self.paused {
             let due = self.accumulator + dt * SPEEDS[self.speed];
-            self.accumulator = pace(due, dt, || {
+            self.accumulator = pace(due, dt, now.elapsed(), || {
                 self.simulate();
                 now.elapsed()
             });
@@ -1134,13 +1150,13 @@ mod pacing_tests {
     #[test]
     fn a_slow_frame_yields_to_input_and_limits_future_debt() {
         let mut steps = 0;
-        let carry = pace(8.5 * DT, 0.1, || {
+        let carry = pace(8.5 * DT, 0.1, Duration::ZERO, || {
             steps += 1;
             Duration::from_millis(steps * 21)
         });
         assert_eq!(steps, 2);
         assert_eq!(carry, 2. * DT);
-        let remainder = pace(carry + DT * 0.25, 0.016, || {
+        let remainder = pace(carry + DT * 0.25, 0.016, Duration::ZERO, || {
             steps += 1;
             Duration::from_millis(1)
         });
@@ -1156,7 +1172,7 @@ mod pacing_tests {
         let mut total_steps = 0;
         for _ in 0..20 {
             let mut work = Duration::ZERO;
-            debt = pace(debt + 0.05, 0.05, || {
+            debt = pace(debt + 0.05, 0.05, Duration::ZERO, || {
                 total_steps += 1;
                 work += Duration::from_millis(6);
                 work
@@ -1168,14 +1184,69 @@ mod pacing_tests {
     }
 
     #[test]
+    fn predictable_overrun_yields_before_the_second_tick_and_retains_debt() {
+        let mut steps = 0;
+        let due = 0.10;
+        let carry = pace(due, 0.10, Duration::ZERO, || {
+            steps += 1;
+            Duration::from_millis(26 * steps)
+        });
+        assert_eq!(steps, 1);
+        assert!((carry - (due - DT)).abs() < 1e-6);
+        let mut cheap = 0;
+        let carry = pace(carry, 0.033, Duration::ZERO, || {
+            cheap += 1;
+            Duration::from_millis(cheap)
+        });
+        assert!(((steps + cheap) as f32 * DT + carry - due).abs() < 1e-6);
+        assert!(carry < DT);
+    }
+
+    #[test]
+    fn clock_progress_stays_exact_when_the_display_and_solver_are_sustainable() {
+        for (hz, millis) in [(20, 8), (30, 8), (60, 6), (120, 5), (144, 4)] {
+            for speed in SPEEDS {
+                let dt = 1.0 / hz as f32;
+                let mut debt = 0.;
+                let mut ticks = 0;
+                for _ in 0..hz * 5 {
+                    let mut elapsed = Duration::ZERO;
+                    debt = pace(debt + dt * speed, dt, Duration::ZERO, || {
+                        ticks += 1;
+                        elapsed += Duration::from_millis(millis);
+                        elapsed
+                    });
+                }
+                assert!((ticks as f32 * DT + debt - 5. * speed).abs() < 0.0005);
+                assert!(debt < DT, "{hz} Hz, {speed} speed: {debt}");
+            }
+        }
+    }
+
+    #[test]
+    fn input_cost_is_not_mistaken_for_an_expensive_physics_step() {
+        let input = Duration::from_millis(18);
+        let mut steps = 0;
+        let debt = pace(4.2 * DT, 0.050, input, || {
+            steps += 1;
+            input + Duration::from_millis(2 * steps)
+        });
+        assert_eq!(steps, 4);
+        assert!((debt - 0.2 * DT).abs() < 1e-6);
+    }
+
+    #[test]
     fn cheap_steps_preserve_the_full_clock_and_fraction() {
         let mut steps = 0;
-        let remainder = pace(7.5 * DT, 0.09, || {
+        let remainder = pace(7.5 * DT, 0.09, Duration::ZERO, || {
             steps += 1;
             Duration::from_millis(steps)
         });
         assert_eq!(steps, 7);
         assert!((remainder - 0.5 * DT).abs() < 1e-6);
-        assert_eq!(pace(remainder, 0.016, || unreachable!()), remainder);
+        assert_eq!(
+            pace(remainder, 0.016, Duration::ZERO, || unreachable!()),
+            remainder
+        );
     }
 }
